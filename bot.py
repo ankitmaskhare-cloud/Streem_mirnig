@@ -14,7 +14,7 @@ from telethon.tl.functions.phone import JoinGroupCallRequest
 from telethon.tl.types import DataJSON, InputGroupCall
 from flask import Flask
 
-BOT_TOKEN = "8927459981:AAGfJCG_3Yajtg1dx9J-6nndcUmlFCtXsQg"
+BOT_TOKEN = "8703196612:AAFxI0S5wpNUWCqNSvL503xO4SC_WkKzLtE"
 ADMIN_ID = 7374203179
 API_ID = 35055508
 API_HASH = "e5b9b02c6a3e789158d243fd2a0e24b4"
