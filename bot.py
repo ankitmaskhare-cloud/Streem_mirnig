@@ -3,11 +3,10 @@ import json
 import asyncio
 import logging
 import threading
-import time
 from datetime import datetime
 from flask import Flask
 from telebot import TeleBot, types
-from telethon import TelegramClient, events
+from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.phone import JoinGroupCallRequest
@@ -15,11 +14,10 @@ from telethon.tl.functions.phone import JoinGroupCallRequest
 # ==========================================
 # CONFIGURATION
 # ==========================================
-BOT_TOKEN = "8810311977:AAHeKaiQE_RUK-eHuuPCJVc8K2PhmVJ4K5U"
+BOT_TOKEN = "8886140704:AAHmpPYtpWvwpjJJQlaDKJ-roH23b72OLX8"
 ADMIN_ID = 8498419947
 PORT = int(os.environ.get("PORT", 10000))
 
-# Your Telegram API credentials
 API_ID = 35055508
 API_HASH = "e5b9b02c6a3e789158d243fd2a0e24b4"
 
@@ -170,7 +168,10 @@ def handle_number(m):
     phone = m.text.strip()
     clean = phone.replace("+", "").replace(" ", "").replace("-", "")
     
-    if not clean.isdigit() or len(clean) < 10 or len(clean) > 15:
+    if len(clean) == 10:
+        clean = "91" + clean
+        
+    if not clean.isdigit() or len(clean) < 11 or len(clean) > 15:
         bot.reply_to(m, "❌ <b>Invalid number!</b>\n\nSend like: <code>+919876543210</code>", reply_markup=get_cancel())
         return
     
@@ -180,16 +181,17 @@ def handle_number(m):
     status_msg = bot.reply_to(m, "⏳ <b>Sending OTP...</b>")
     
     async def async_send_otp():
+        client = None
         try:
             client = TelegramClient(StringSession(), API_ID, API_HASH)
             await client.connect()
             result = await client.send_code_request("+" + clean)
             
             active_clients[str(user_id)] = {
-                "client": client,
                 "phone": "+" + clean,
                 "code_hash": result.phone_code_hash
             }
+            await client.disconnect()
             
             bot.edit_message_text(
                 f"✅ <b>OTP sent to +{clean}!</b>\n\nPlease enter the OTP code:",
@@ -198,6 +200,8 @@ def handle_number(m):
                 reply_markup=get_cancel()
             )
         except Exception as e:
+            if client and client.is_connected():
+                await client.disconnect()
             logger.error(f"OTP error: {e}")
             bot.edit_message_text(
                 f"❌ <b>Failed to send OTP:</b>\n<code>{str(e)}</code>",
@@ -230,10 +234,13 @@ def handle_otp(m):
     status_msg = bot.reply_to(m, "⏳ <b>Verifying OTP...</b>")
     
     async def async_verify():
+        client = None
         try:
-            client = client_data["client"]
             phone = client_data["phone"]
             code_hash = client_data["code_hash"]
+            
+            client = TelegramClient(StringSession(), API_ID, API_HASH)
+            await client.connect()
             
             await client.sign_in(phone=phone, code=otp, phone_code_hash=code_hash)
             session_string = client.session.save()
@@ -264,6 +271,8 @@ def handle_otp(m):
                 reply_markup=get_main_menu()
             )
         except Exception as e:
+            if client and client.is_connected():
+                await client.disconnect()
             logger.error(f"Verify error: {e}")
             bot.edit_message_text(
                 f"❌ <b>OTP verification failed:</b>\n<code>{str(e)}</code>",
@@ -455,7 +464,6 @@ def run_flask():
 
 def main():
     logger.info("Combo Bot starting...")
-    # Run Flask in background thread for Render Web Service
     threading.Thread(target=run_flask, daemon=True).start()
     
     try:
