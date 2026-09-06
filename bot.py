@@ -10,7 +10,7 @@ from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.errors import SessionPasswordNeededError
 from telethon.tl.functions.channels import JoinChannelRequest
-from telethon.tl.functions.phone import JoinGroupCallRequest
+from telethon.tl.functions.phone import JoinGroupCallRequest, GetGroupCallRequest
 from telethon.tl.types import DataJSON, InputGroupCall
 from flask import Flask
 
@@ -397,7 +397,7 @@ def handle_stream(m):
     
     threading.Thread(target=join_stream, daemon=True).start()
 
-# ========== AUTO STREAM SYSTEM ==========
+# ========== AUTO STREAM SYSTEM (ENHANCED DETECTION) ==========
 
 @bot.callback_query_handler(func=lambda call: call.data == "auto_stream_menu")
 def cb_auto_stream_menu(call):
@@ -467,9 +467,8 @@ def cb_back_menu(call):
     )
     bot.answer_callback_query(call.id)
 
-# Background Auto-Stream Monitor Task
+# Background Auto-Stream Monitor Task (Optimized & Direct Call Fetching)
 def background_auto_stream_monitor():
-    """Periodically checks the configured channel for active voice calls and auto-joins."""
     async def monitor_loop():
         while True:
             try:
@@ -478,42 +477,52 @@ def background_auto_stream_monitor():
                     if not accounts or not channel_name:
                         continue
                     
-                    # Use the first account to check for active call status
+                    # Connect with the first account to scan for live call
                     client = TelegramClient(StringSession(accounts[0]["session"]), API_ID, API_HASH)
-                    await client.connect()
                     try:
+                        await client.connect()
                         from telethon import functions as tl_functions
                         entity = await client.get_entity(channel_name)
+                        
+                        # Direct full channel info fetch
                         full_channel = await client(tl_functions.channels.GetFullChannelRequest(entity))
                         
                         if full_channel and full_channel.full_chat and full_channel.full_chat.call:
                             call_obj = full_channel.full_chat.call
-                            input_call = InputGroupCall(id=call_obj.id, access_hash=call_obj.access_hash)
                             
-                            # Trigger join for all accounts if a call is live
-                            for acc in accounts:
-                                try:
-                                    ac_client = TelegramClient(StringSession(acc["session"]), API_ID, API_HASH)
-                                    await ac_client.connect()
-                                    me = await ac_client.get_me()
+                            # Double check group call details to ensure it's actively broadcasting
+                            try:
+                                group_call_res = await client(GetGroupCallRequest(call=call_obj, limit=1))
+                                if group_call_res:
+                                    input_call = InputGroupCall(id=call_obj.id, access_hash=call_obj.access_hash)
                                     
-                                    try:
-                                        await ac_client(JoinChannelRequest(entity))
-                                    except:
-                                        pass
+                                    # Launch join routine for all accounts
+                                    for acc in accounts:
+                                        try:
+                                            ac_client = TelegramClient(StringSession(acc["session"]), API_ID, API_HASH)
+                                            await ac_client.connect()
+                                            me = await ac_client.get_me()
+                                            
+                                            try:
+                                                await ac_client(JoinChannelRequest(entity))
+                                            except:
+                                                pass
+                                            
+                                            await ac_client(JoinGroupCallRequest(
+                                                call=input_call,
+                                                params=DataJSON(data="{}"),
+                                                muted=True,
+                                                join_as=me
+                                            ))
+                                            await ac_client.disconnect()
+                                        except Exception as inner_e:
+                                            logger.error(f"Auto-join error for {acc['phone']}: {inner_e}")
                                     
-                                    await ac_client(JoinGroupCallRequest(
-                                        call=input_call,
-                                        params=DataJSON(data="{}"),
-                                        muted=True,
-                                        join_as=me
-                                    ))
-                                    await ac_client.disconnect()
-                                except Exception as inner_e:
-                                    logger.error(f"Auto-join error for {acc['phone']}: {inner_e}")
-                            
-                            # Sleep for 10 minutes to avoid spamming join attempts on the same live call
-                            await asyncio.sleep(600)
+                                    # Sleep for 10 minutes to avoid repeated triggering on the same live stream session
+                                    await asyncio.sleep(600)
+                            except Exception as gc_err:
+                                logger.error(f"Group call check error: {gc_err}")
+                                
                     except Exception as e:
                         logger.error(f"Monitor check error for @{channel_name}: {e}")
                     finally:
@@ -522,7 +531,7 @@ def background_auto_stream_monitor():
             except Exception as outer_e:
                 logger.error(f"Background monitor loop error: {outer_e}")
             
-            await asyncio.sleep(30) # Check every 30 seconds
+            await asyncio.sleep(20) # Check every 20 seconds
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
@@ -572,14 +581,11 @@ def run_bot():
         logger.critical(f"Critical error: {e}")
 
 if __name__ == "__main__":
-    # Start bot thread
     bot_thread = threading.Thread(target=run_bot, daemon=True)
     bot_thread.start()
     
-    # Start background auto-stream monitor thread
     monitor_thread = threading.Thread(target=background_auto_stream_monitor, daemon=True)
     monitor_thread.start()
     
-    # Start Flask server for Render Web Service
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
