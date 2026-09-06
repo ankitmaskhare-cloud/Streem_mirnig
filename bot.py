@@ -15,7 +15,7 @@ from telethon.tl.functions.phone import JoinGroupCallRequest
 # ==========================================
 # CONFIGURATION
 # ==========================================
-BOT_TOKEN = "8886140704:AAHmpPYtpWvwpjJJQlaDKJ-roH23b72OLX8"
+BOT_TOKEN = "8810311977:AAHeKaiQE_RUK-eHuuPCJVc8K2PhmVJ4K5U"
 ADMIN_ID = 8498419947
 PORT = int(os.environ.get("PORT", 10000))
 
