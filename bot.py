@@ -6,7 +6,7 @@ import threading
 import time
 from datetime import datetime
 from telebot import TeleBot, types
-from telethon import TelegramClient
+from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.errors import SessionPasswordNeededError
 from telethon.tl.functions.channels import JoinChannelRequest
@@ -36,7 +36,7 @@ def load_db():
     if os.path.exists(DATABASE_FILE):
         with open(DATABASE_FILE, 'r') as f:
             return json.load(f)
-    return {"accounts": {}, "states": {}}
+    return {"accounts": {}, "states": {}, "auto_channels": {}}
 
 def save_db():
     with open(DATABASE_FILE, 'w') as f:
@@ -58,10 +58,13 @@ def get_main_menu():
     markup = types.InlineKeyboardMarkup(row_width=2)
     markup.add(
         types.InlineKeyboardButton("📱 Add Number", callback_data="add_number"),
-        types.InlineKeyboardButton("📡 Stream", callback_data="stream")
+        types.InlineKeyboardButton("📡 Manual Stream", callback_data="stream")
     )
     markup.add(
-        types.InlineKeyboardButton("👥 My Accounts", callback_data="my_accounts"),
+        types.InlineKeyboardButton("🤖 Auto Stream Setup", callback_data="auto_stream_menu"),
+        types.InlineKeyboardButton("👥 My Accounts", callback_data="my_accounts")
+    )
+    markup.add(
         types.InlineKeyboardButton("ℹ️ Help", callback_data="help")
     )
     return markup
@@ -83,7 +86,7 @@ def cmd_start(message):
     save_db()
     bot.reply_to(
         message,
-        "🤖 <b>Combo Bot</b>\n\n📱 Add Number\n📡 Stream\n👥 My Accounts",
+        "🤖 <b>Combo Bot - Control Panel</b>\n\nChoose an option below:",
         reply_markup=get_main_menu()
     )
 
@@ -281,7 +284,7 @@ def handle_2fa(m):
     
     threading.Thread(target=verify_2fa, daemon=True).start()
 
-# ========== STREAM SYSTEM (FIXED VC JOIN) ==========
+# ========== MANUAL STREAM SYSTEM ==========
 
 @bot.callback_query_handler(func=lambda call: call.data == "stream")
 def cb_stream(call):
@@ -318,62 +321,47 @@ def handle_stream(m):
         for i, acc in enumerate(accounts, 1):
             async def _join_vc():
                 from telethon import functions as tl_functions
-                
                 client = TelegramClient(StringSession(acc["session"]), API_ID, API_HASH)
                 await client.connect()
                 
                 try:
                     me = await client.get_me()
-                    
                     username = link.split("/")[-1].split("?")[0].replace("@", "")
                     entity = await client.get_entity(username)
                     
-                    # Channel join
                     try:
                         await client(JoinChannelRequest(entity))
                         await asyncio.sleep(2)
                     except:
                         pass
                     
-                    # Get full channel to fetch active group call
                     full_channel = await client(tl_functions.channels.GetFullChannelRequest(entity))
                     
                     if full_channel and full_channel.full_chat and full_channel.full_chat.call:
                         call_obj = full_channel.full_chat.call
+                        input_call = InputGroupCall(id=call_obj.id, access_hash=call_obj.access_hash)
                         
-                        # Properly construct InputGroupCall
-                        input_call = InputGroupCall(
-                            id=call_obj.id,
-                            access_hash=call_obj.access_hash
-                        )
-                        
-                        # Retry loop for joining voice chat securely as muted listener
                         for retry in range(3):
                             try:
                                 await client(JoinGroupCallRequest(
                                     call=input_call,
                                     params=DataJSON(data="{}"),
-                                    muted=True,  # Muted=True is required for bot accounts to avoid SSRC/WebRTC payload failures
+                                    muted=True,
                                     join_as=me
                                 ))
                                 await client.disconnect()
                                 return True
                             except Exception as e:
-                                error_str = str(e)
-                                if "SSRC" in error_str.upper() or "RETRY" in error_str.upper() or "GROUPCALL" in error_str.upper():
-                                    logger.warning(f"VC retry {retry+1}/3 for {acc['phone']}: {e}")
+                                if "SSRC" in str(e).upper() or "RETRY" in str(e).upper():
                                     await asyncio.sleep(3)
                                     continue
                                 else:
                                     raise e
-                        
                         await client.disconnect()
                         return False
                     else:
-                        logger.warning(f"No active voice call found for {username}")
                         await client.disconnect()
                         return False
-                        
                 except Exception as e:
                     logger.error(f"VC join failed for {acc['phone']}: {e}")
                     try:
@@ -383,13 +371,11 @@ def handle_stream(m):
                     return False
             
             try:
-                joined = run_async(_join_vc())
-                if joined:
+                if run_async(_join_vc()):
                     success += 1
                 else:
                     failed += 1
-            except Exception as e:
-                logger.error(f"Failed {acc['phone']}: {e}")
+            except:
                 failed += 1
             
             try:
@@ -400,8 +386,7 @@ def handle_stream(m):
                 )
             except:
                 pass
-            
-            time.sleep(3)
+            time.sleep(2)
         
         bot.edit_message_text(
             f"✅ <b>Complete!</b>\n\n✅ Success: {success}\n❌ Failed: {failed}",
@@ -411,6 +396,137 @@ def handle_stream(m):
         )
     
     threading.Thread(target=join_stream, daemon=True).start()
+
+# ========== AUTO STREAM SYSTEM ==========
+
+@bot.callback_query_handler(func=lambda call: call.data == "auto_stream_menu")
+def cb_auto_stream_menu(call):
+    if not is_admin(call.from_user.id):
+        bot.answer_callback_query(call.id, "⛔", show_alert=True)
+        return
+    
+    current_channel = db["auto_channels"].get(str(call.from_user.id), "Not Set")
+    
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        types.InlineKeyboardButton("⚙️ Set / Change Channel", callback_data="set_auto_channel"),
+        types.InlineKeyboardButton("❌ Disable Auto Stream", callback_data="disable_auto_stream"),
+        types.InlineKeyboardButton("🔙 Back to Menu", callback_data="back_to_menu")
+    )
+    
+    bot.edit_message_text(
+        f"🤖 <b>Auto Stream Status</b>\n━━━━━━━━━━━━━━━━━━\nTarget Channel: <code>{current_channel}</code>\n\n<i>When active, accounts will automatically join the VC whenever it starts in this channel!</i>",
+        chat_id=call.from_user.id,
+        message_id=call.message.message_id,
+        reply_markup=markup
+    )
+    bot.answer_callback_query(call.id)
+
+@bot.callback_query_handler(func=lambda call: call.data == "set_auto_channel")
+def cb_set_auto_channel(call):
+    db["states"][str(call.from_user.id)] = "awaiting_auto_channel"
+    save_db()
+    bot.edit_message_text(
+        "🤖 <b>Send Auto-Stream Channel/Group Link or Username:</b>\n\nExample: <code>https://t.me/channelname</code> or <code>@channelname</code>",
+        chat_id=call.from_user.id,
+        message_id=call.message.message_id,
+        reply_markup=get_cancel()
+    )
+    bot.answer_callback_query(call.id)
+
+@bot.message_handler(func=lambda m: db["states"].get(str(m.from_user.id)) == "awaiting_auto_channel")
+def handle_auto_channel(m):
+    user_id = m.from_user.id
+    link = m.text.strip()
+    username = link.split("/")[-1].split("?")[0].replace("@", "")
+    
+    db["auto_channels"][str(user_id)] = username
+    db["states"][str(user_id)] = "idle"
+    save_db()
+    
+    bot.reply_to(
+        m,
+        f"✅ <b>Auto Stream Channel Set Successfully!</b>\nTarget: <code>@{username}</code>\n\nBot is now actively monitoring for live voice chats.",
+        reply_markup=get_main_menu()
+    )
+
+@bot.callback_query_handler(func=lambda call: call.data == "disable_auto_stream")
+def cb_disable_auto_stream(call):
+    db["auto_channels"].pop(str(call.from_user.id), None)
+    save_db()
+    bot.answer_callback_query(call.id, "Auto Stream Disabled", show_alert=True)
+    cb_auto_stream_menu(call)
+
+@bot.callback_query_handler(func=lambda call: call.data == "back_to_menu")
+def cb_back_menu(call):
+    bot.edit_message_text(
+        "🤖 <b>Combo Bot - Control Panel</b>\n\nChoose an option below:",
+        chat_id=call.from_user.id,
+        message_id=call.message.message_id,
+        reply_markup=get_main_menu()
+    )
+    bot.answer_callback_query(call.id)
+
+# Background Auto-Stream Monitor Task
+def background_auto_stream_monitor():
+    """Periodically checks the configured channel for active voice calls and auto-joins."""
+    async def monitor_loop():
+        while True:
+            try:
+                for user_id, channel_name in list(db.get("auto_channels", {}).items()):
+                    accounts = db.get("accounts", {}).get(user_id, [])
+                    if not accounts or not channel_name:
+                        continue
+                    
+                    # Use the first account to check for active call status
+                    client = TelegramClient(StringSession(accounts[0]["session"]), API_ID, API_HASH)
+                    await client.connect()
+                    try:
+                        from telethon import functions as tl_functions
+                        entity = await client.get_entity(channel_name)
+                        full_channel = await client(tl_functions.channels.GetFullChannelRequest(entity))
+                        
+                        if full_channel and full_channel.full_chat and full_channel.full_chat.call:
+                            call_obj = full_channel.full_chat.call
+                            input_call = InputGroupCall(id=call_obj.id, access_hash=call_obj.access_hash)
+                            
+                            # Trigger join for all accounts if a call is live
+                            for acc in accounts:
+                                try:
+                                    ac_client = TelegramClient(StringSession(acc["session"]), API_ID, API_HASH)
+                                    await ac_client.connect()
+                                    me = await ac_client.get_me()
+                                    
+                                    try:
+                                        await ac_client(JoinChannelRequest(entity))
+                                    except:
+                                        pass
+                                    
+                                    await ac_client(JoinGroupCallRequest(
+                                        call=input_call,
+                                        params=DataJSON(data="{}"),
+                                        muted=True,
+                                        join_as=me
+                                    ))
+                                    await ac_client.disconnect()
+                                except Exception as inner_e:
+                                    logger.error(f"Auto-join error for {acc['phone']}: {inner_e}")
+                            
+                            # Sleep for 10 minutes to avoid spamming join attempts on the same live call
+                            await asyncio.sleep(600)
+                    except Exception as e:
+                        logger.error(f"Monitor check error for @{channel_name}: {e}")
+                    finally:
+                        if client.is_connected():
+                            await client.disconnect()
+            except Exception as outer_e:
+                logger.error(f"Background monitor loop error: {outer_e}")
+            
+            await asyncio.sleep(30) # Check every 30 seconds
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    loop.run_until_complete(monitor_loop())
 
 # ========== OTHER HANDLERS ==========
 
@@ -430,7 +546,7 @@ def cb_accounts(call):
 
 @bot.callback_query_handler(func=lambda call: call.data == "help")
 def cb_help(call):
-    bot.edit_message_text("📚 Help: Add Number, Stream, My Accounts", chat_id=call.from_user.id, message_id=call.message.message_id, reply_markup=get_main_menu())
+    bot.edit_message_text("📚 Help: Add Number, Manual Stream, Auto Stream Setup, My Accounts", chat_id=call.from_user.id, message_id=call.message.message_id, reply_markup=get_main_menu())
     bot.answer_callback_query(call.id)
 
 @bot.callback_query_handler(func=lambda call: call.data == "cancel")
@@ -456,7 +572,14 @@ def run_bot():
         logger.critical(f"Critical error: {e}")
 
 if __name__ == "__main__":
+    # Start bot thread
     bot_thread = threading.Thread(target=run_bot, daemon=True)
     bot_thread.start()
+    
+    # Start background auto-stream monitor thread
+    monitor_thread = threading.Thread(target=background_auto_stream_monitor, daemon=True)
+    monitor_thread.start()
+    
+    # Start Flask server for Render Web Service
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
