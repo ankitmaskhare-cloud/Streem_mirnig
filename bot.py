@@ -1,591 +1,538 @@
 import os
 import json
 import asyncio
-import logging
-import threading
-import time
-from datetime import datetime
-from telebot import TeleBot, types
+from aiohttp import web
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
-from telethon.errors import SessionPasswordNeededError
-from telethon.tl.functions.channels import JoinChannelRequest
-from telethon.tl.functions.phone import JoinGroupCallRequest, GetGroupCallRequest
-from telethon.tl.types import DataJSON, InputGroupCall
-from flask import Flask
+from telethon.errors import FloodWaitError, SessionPasswordNeededError
+from telegram import Update
+from telegram.ext import (
+    ApplicationBuilder,
+    ChatJoinRequestHandler,
+    CommandHandler,
+    MessageHandler,
+    ContextTypes,
+    filters,
+)
 
-BOT_TOKEN = "8886140704:AAHmpPYtpWvwpjJJQlaDKJ-roH23b72OLX8"
-ADMIN_ID = 6783055606
-API_ID = 37344308
-API_HASH = "9d7572be2c44f726721ab4d1ba2e2bcd"
+# --- Config ---
+TITLE = os.getenv("TITLE", "Yaarwin")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9065028572:AAE2ta4QkUt7xbAADfzWeX8XQh2B_lbPf1o").strip()
+API_ID = int(os.getenv("API_ID", "37344308"))
+API_HASH = os.getenv("API_HASH", "9d7572be2c44f726721ab4d1ba2e2bcd").strip()
+PORT = int(os.getenv("PORT", "10000"))
 
-app = Flask(__name__)
+ADMIN_USER_IDS = {
+    int(uid.strip())
+    for uid in os.getenv("ADMIN_USER_IDS", "").split(",")
+    if uid.strip().isdigit()
+}
 
-@app.route('/')
-def home():
-    return "Combo Bot is running!"
+STATE_FILE = "state.json"
 
-logging.basicConfig(format='%(asctime)s - %(levelname)s - %(message)s', level=logging.INFO)
-logger = logging.getLogger(__name__)
+STATE = {
+    "string_session": os.getenv("TG_STRING_SESSION", "").strip(),
+    "welcome_message": os.getenv(
+        "WELCOME_MESSAGE",
+        f"Thanks for joining {{first_name}}! Welcome to {TITLE} 🎉"
+    ),
+    "offline_message": os.getenv(
+        "OFFLINE_MESSAGE",
+        "Owner अभी offline है, कृपया बाद में संपर्क करें। 🙏"
+    ),
+    "join_message": os.getenv(
+        "JOIN_MESSAGE",
+        "नमस्ते {first_name}! आपने {channel} में जॉइन रिक्वेस्ट भेजी थी, "
+        "इसलिए यह संदेश भेजा गया है। अगर आप ऐसे संदेश नहीं चाहते, तो कृपया इस चैट को ब्लॉक करें। 🙏"
+    ),
+    "offline_reply_enabled": False,
+    "join_dm_enabled": False,
+    "dm_delay": float(os.getenv("DM_DELAY_SECONDS", "4")),
+}
 
-bot = TeleBot(BOT_TOKEN, threaded=True, parse_mode="HTML")
+user_client: TelegramClient | None = None
+dm_lock = asyncio.Lock()
+pending_logins: dict[int, dict] = {}
+offline_replied: dict[int, float] = {}
+OFFLINE_REPLY_COOLDOWN = 3600  # एक ही व्यक्ति को 1 घंटे में केवल एक बार offline जवाब
 
-DATABASE_FILE = "combo_database.json"
 
-def load_db():
-    if os.path.exists(DATABASE_FILE):
-        with open(DATABASE_FILE, 'r') as f:
-            return json.load(f)
-    return {"accounts": {}, "states": {}, "auto_channels": {}}
-
-def save_db():
-    with open(DATABASE_FILE, 'w') as f:
-        json.dump(db, f, indent=2)
-
-db = load_db()
-
-telethon_loop = asyncio.new_event_loop()
-telethon_thread = threading.Thread(target=telethon_loop.run_forever, daemon=True)
-telethon_thread.start()
-
-active_clients = {}
-
-def run_async(coro):
-    future = asyncio.run_coroutine_threadsafe(coro, telethon_loop)
-    return future.result(timeout=60)
-
-def get_main_menu():
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    markup.add(
-        types.InlineKeyboardButton("📱 Add Number", callback_data="add_number"),
-        types.InlineKeyboardButton("📡 Manual Stream", callback_data="stream")
-    )
-    markup.add(
-        types.InlineKeyboardButton("🤖 Auto Stream Setup", callback_data="auto_stream_menu"),
-        types.InlineKeyboardButton("👥 My Accounts", callback_data="my_accounts")
-    )
-    markup.add(
-        types.InlineKeyboardButton("ℹ️ Help", callback_data="help")
-    )
-    return markup
-
-def get_cancel():
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    markup.add(types.InlineKeyboardButton("❌ Cancel", callback_data="cancel"))
-    return markup
-
-def is_admin(user_id):
-    return user_id == ADMIN_ID
-
-@bot.message_handler(commands=['start'])
-def cmd_start(message):
-    if not is_admin(message.from_user.id):
-        bot.reply_to(message, "⛔ Unauthorized")
-        return
-    db["states"][str(message.from_user.id)] = "idle"
-    save_db()
-    bot.reply_to(
-        message,
-        "🤖 <b>Combo Bot - Control Panel</b>\n\nChoose an option below:",
-        reply_markup=get_main_menu()
-    )
-
-@bot.callback_query_handler(func=lambda call: call.data == "add_number")
-def cb_add_number(call):
-    if not is_admin(call.from_user.id):
-        bot.answer_callback_query(call.id, "⛔", show_alert=True)
-        return
-    db["states"][str(call.from_user.id)] = "awaiting_number"
-    save_db()
-    bot.edit_message_text(
-        "📱 <b>Send phone number:</b>\n\nFormat: <code>+919876543210</code>",
-        chat_id=call.from_user.id,
-        message_id=call.message.message_id,
-        reply_markup=get_cancel()
-    )
-    bot.answer_callback_query(call.id)
-
-@bot.message_handler(func=lambda m: db["states"].get(str(m.from_user.id)) == "awaiting_number")
-def handle_number(m):
-    user_id = m.from_user.id
-    phone = m.text.strip().replace("+", "").replace(" ", "").replace("-", "")
-    
-    if not phone.isdigit() or len(phone) < 10:
-        bot.reply_to(m, "❌ Invalid number", reply_markup=get_cancel())
-        return
-    
-    db["states"][str(user_id)] = "awaiting_otp"
-    save_db()
-    
-    status_msg = bot.reply_to(m, "⏳ <b>Sending OTP...</b>")
-    
-    def send_otp():
-        async def _send():
-            client = TelegramClient(StringSession(), API_ID, API_HASH)
-            await client.connect()
-            result = await client.send_code_request(phone)
-            active_clients[str(user_id)] = {
-                "client": client,
-                "phone": phone,
-                "code_hash": result.phone_code_hash
-            }
-            return result.phone_code_hash
-        
-        try:
-            run_async(_send())
-            bot.edit_message_text(
-                f"✅ <b>OTP sent to {phone}!</b>\n\nEnter OTP code:",
-                chat_id=user_id,
-                message_id=status_msg.message_id,
-                reply_markup=get_cancel()
-            )
-        except Exception as e:
-            logger.error(f"OTP error: {e}")
-            bot.edit_message_text(
-                f"❌ Failed: {str(e)}",
-                chat_id=user_id,
-                message_id=status_msg.message_id,
-                reply_markup=get_main_menu()
-            )
-            db["states"][str(user_id)] = "idle"
-            save_db()
-    
-    threading.Thread(target=send_otp, daemon=True).start()
-
-@bot.message_handler(func=lambda m: db["states"].get(str(m.from_user.id)) == "awaiting_otp")
-def handle_otp(m):
-    user_id = m.from_user.id
-    otp = m.text.strip()
-    
-    client_data = active_clients.get(str(user_id))
-    if not client_data:
-        bot.reply_to(m, "❌ Session expired. Start again.", reply_markup=get_main_menu())
-        db["states"][str(user_id)] = "idle"
-        save_db()
-        return
-    
-    status_msg = bot.reply_to(m, "⏳ <b>Verifying OTP...</b>")
-    
-    def verify_otp():
-        async def _verify():
-            client = client_data["client"]
-            phone = client_data["phone"]
-            code_hash = client_data["code_hash"]
-            
-            try:
-                await client.sign_in(phone=phone, code=otp, phone_code_hash=code_hash)
-            except SessionPasswordNeededError:
-                db["states"][str(user_id)] = "awaiting_2fa"
-                save_db()
-                bot.edit_message_text(
-                    "🔐 <b>2FA Password Required!</b>\n\nEnter password:",
-                    chat_id=user_id,
-                    message_id=status_msg.message_id,
-                    reply_markup=get_cancel()
-                )
-                return None
-            
-            session_string = client.session.save()
-            me = await client.get_me()
-            
-            if str(user_id) not in db["accounts"]:
-                db["accounts"][str(user_id)] = []
-            
-            db["accounts"][str(user_id)].append({
-                "phone": phone,
-                "session": session_string,
-                "name": me.first_name or "Unknown",
-                "username": me.username or "",
-                "added_at": datetime.now().isoformat()
-            })
-            
-            db["states"][str(user_id)] = "idle"
-            save_db()
-            
-            await client.disconnect()
-            active_clients.pop(str(user_id), None)
-            
-            total = len(db["accounts"][str(user_id)])
-            
-            bot.edit_message_text(
-                f"🎉 <b>Account Added!</b>\n\n📱 {phone}\n👤 {me.first_name}\n📊 Total: {total}",
-                chat_id=user_id,
-                message_id=status_msg.message_id,
-                reply_markup=get_main_menu()
-            )
-            return me
-        
-        try:
-            run_async(_verify())
-        except Exception as e:
-            logger.error(f"Verify error: {e}")
-            bot.edit_message_text(
-                f"❌ Failed: {str(e)}",
-                chat_id=user_id,
-                message_id=status_msg.message_id,
-                reply_markup=get_cancel()
-            )
-    
-    threading.Thread(target=verify_otp, daemon=True).start()
-
-@bot.message_handler(func=lambda m: db["states"].get(str(m.from_user.id)) == "awaiting_2fa")
-def handle_2fa(m):
-    user_id = m.from_user.id
-    password = m.text.strip()
-    
-    client_data = active_clients.get(str(user_id))
-    if not client_data:
-        bot.reply_to(m, "❌ Session expired.", reply_markup=get_main_menu())
-        return
-    
-    status_msg = bot.reply_to(m, "⏳ <b>Verifying...</b>")
-    
-    def verify_2fa():
-        async def _2fa():
-            client = client_data["client"]
-            await client.sign_in(password=password)
-            
-            session_string = client.session.save()
-            me = await client.get_me()
-            
-            if str(user_id) not in db["accounts"]:
-                db["accounts"][str(user_id)] = []
-            
-            db["accounts"][str(user_id)].append({
-                "phone": client_data["phone"],
-                "session": session_string,
-                "name": me.first_name or "Unknown",
-                "username": me.username or "",
-                "added_at": datetime.now().isoformat()
-            })
-            
-            db["states"][str(user_id)] = "idle"
-            save_db()
-            await client.disconnect()
-            active_clients.pop(str(user_id), None)
-            
-            bot.edit_message_text(
-                f"🎉 <b>Account Added!</b>\n\n📱 {client_data['phone']}\n👤 {me.first_name}",
-                chat_id=user_id,
-                message_id=status_msg.message_id,
-                reply_markup=get_main_menu()
-            )
-        
-        try:
-            run_async(_2fa())
-        except Exception as e:
-            logger.error(f"2FA error: {e}")
-            bot.edit_message_text(
-                f"❌ Failed: {str(e)}",
-                chat_id=user_id,
-                message_id=status_msg.message_id,
-                reply_markup=get_cancel()
-            )
-    
-    threading.Thread(target=verify_2fa, daemon=True).start()
-
-# ========== MANUAL STREAM SYSTEM ==========
-
-@bot.callback_query_handler(func=lambda call: call.data == "stream")
-def cb_stream(call):
-    if not is_admin(call.from_user.id):
-        bot.answer_callback_query(call.id, "⛔", show_alert=True)
-        return
-    accounts = db["accounts"].get(str(call.from_user.id), [])
-    if not accounts:
-        bot.answer_callback_query(call.id, "❌ No accounts!", show_alert=True)
-        return
-    db["states"][str(call.from_user.id)] = "awaiting_stream"
-    save_db()
-    bot.edit_message_text(
-        f"📡 <b>Send VC Link:</b>\n\nAccounts: {len(accounts)}",
-        chat_id=call.from_user.id,
-        message_id=call.message.message_id,
-        reply_markup=get_cancel()
-    )
-    bot.answer_callback_query(call.id)
-
-@bot.message_handler(func=lambda m: db["states"].get(str(m.from_user.id)) == "awaiting_stream")
-def handle_stream(m):
-    user_id = m.from_user.id
-    link = m.text.strip()
-    db["states"][str(user_id)] = "idle"
-    save_db()
-    accounts = db["accounts"].get(str(user_id), [])
-    status_msg = bot.reply_to(m, f"🚀 <b>Joining {len(accounts)} accounts...</b>", reply_markup=get_main_menu())
-    
-    def join_stream():
-        success = 0
-        failed = 0
-        
-        for i, acc in enumerate(accounts, 1):
-            async def _join_vc():
-                from telethon import functions as tl_functions
-                client = TelegramClient(StringSession(acc["session"]), API_ID, API_HASH)
-                await client.connect()
-                
-                try:
-                    me = await client.get_me()
-                    username = link.split("/")[-1].split("?")[0].replace("@", "")
-                    entity = await client.get_entity(username)
-                    
-                    try:
-                        await client(JoinChannelRequest(entity))
-                        await asyncio.sleep(2)
-                    except:
-                        pass
-                    
-                    full_channel = await client(tl_functions.channels.GetFullChannelRequest(entity))
-                    
-                    if full_channel and full_channel.full_chat and full_channel.full_chat.call:
-                        call_obj = full_channel.full_chat.call
-                        input_call = InputGroupCall(id=call_obj.id, access_hash=call_obj.access_hash)
-                        
-                        for retry in range(3):
-                            try:
-                                await client(JoinGroupCallRequest(
-                                    call=input_call,
-                                    params=DataJSON(data="{}"),
-                                    muted=True,
-                                    join_as=me
-                                ))
-                                await client.disconnect()
-                                return True
-                            except Exception as e:
-                                if "SSRC" in str(e).upper() or "RETRY" in str(e).upper():
-                                    await asyncio.sleep(3)
-                                    continue
-                                else:
-                                    raise e
-                        await client.disconnect()
-                        return False
-                    else:
-                        await client.disconnect()
-                        return False
-                except Exception as e:
-                    logger.error(f"VC join failed for {acc['phone']}: {e}")
-                    try:
-                        await client.disconnect()
-                    except:
-                        pass
-                    return False
-            
-            try:
-                if run_async(_join_vc()):
-                    success += 1
-                else:
-                    failed += 1
-            except:
-                failed += 1
-            
-            try:
-                bot.edit_message_text(
-                    f"🚀 <b>Processing...</b>\n\n✅ Success: {success}\n❌ Failed: {failed}",
-                    chat_id=user_id,
-                    message_id=status_msg.message_id
-                )
-            except:
-                pass
-            time.sleep(2)
-        
-        bot.edit_message_text(
-            f"✅ <b>Complete!</b>\n\n✅ Success: {success}\n❌ Failed: {failed}",
-            chat_id=user_id,
-            message_id=status_msg.message_id,
-            reply_markup=get_main_menu()
-        )
-    
-    threading.Thread(target=join_stream, daemon=True).start()
-
-# ========== AUTO STREAM SYSTEM (ENHANCED DETECTION) ==========
-
-@bot.callback_query_handler(func=lambda call: call.data == "auto_stream_menu")
-def cb_auto_stream_menu(call):
-    if not is_admin(call.from_user.id):
-        bot.answer_callback_query(call.id, "⛔", show_alert=True)
-        return
-    
-    current_channel = db["auto_channels"].get(str(call.from_user.id), "Not Set")
-    
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    markup.add(
-        types.InlineKeyboardButton("⚙️ Set / Change Channel", callback_data="set_auto_channel"),
-        types.InlineKeyboardButton("❌ Disable Auto Stream", callback_data="disable_auto_stream"),
-        types.InlineKeyboardButton("🔙 Back to Menu", callback_data="back_to_menu")
-    )
-    
-    bot.edit_message_text(
-        f"🤖 <b>Auto Stream Status</b>\n━━━━━━━━━━━━━━━━━━\nTarget Channel: <code>{current_channel}</code>\n\n<i>When active, accounts will automatically join the VC whenever it starts in this channel!</i>",
-        chat_id=call.from_user.id,
-        message_id=call.message.message_id,
-        reply_markup=markup
-    )
-    bot.answer_callback_query(call.id)
-
-@bot.callback_query_handler(func=lambda call: call.data == "set_auto_channel")
-def cb_set_auto_channel(call):
-    db["states"][str(call.from_user.id)] = "awaiting_auto_channel"
-    save_db()
-    bot.edit_message_text(
-        "🤖 <b>Send Auto-Stream Channel/Group Link or Username:</b>\n\nExample: <code>https://t.me/channelname</code> or <code>@channelname</code>",
-        chat_id=call.from_user.id,
-        message_id=call.message.message_id,
-        reply_markup=get_cancel()
-    )
-    bot.answer_callback_query(call.id)
-
-@bot.message_handler(func=lambda m: db["states"].get(str(m.from_user.id)) == "awaiting_auto_channel")
-def handle_auto_channel(m):
-    user_id = m.from_user.id
-    link = m.text.strip()
-    username = link.split("/")[-1].split("?")[0].replace("@", "")
-    
-    db["auto_channels"][str(user_id)] = username
-    db["states"][str(user_id)] = "idle"
-    save_db()
-    
-    bot.reply_to(
-        m,
-        f"✅ <b>Auto Stream Channel Set Successfully!</b>\nTarget: <code>@{username}</code>\n\nBot is now actively monitoring for live voice chats.",
-        reply_markup=get_main_menu()
-    )
-
-@bot.callback_query_handler(func=lambda call: call.data == "disable_auto_stream")
-def cb_disable_auto_stream(call):
-    db["auto_channels"].pop(str(call.from_user.id), None)
-    save_db()
-    bot.answer_callback_query(call.id, "Auto Stream Disabled", show_alert=True)
-    cb_auto_stream_menu(call)
-
-@bot.callback_query_handler(func=lambda call: call.data == "back_to_menu")
-def cb_back_menu(call):
-    bot.edit_message_text(
-        "🤖 <b>Combo Bot - Control Panel</b>\n\nChoose an option below:",
-        chat_id=call.from_user.id,
-        message_id=call.message.message_id,
-        reply_markup=get_main_menu()
-    )
-    bot.answer_callback_query(call.id)
-
-# Background Auto-Stream Monitor Task (Optimized & Direct Call Fetching)
-def background_auto_stream_monitor():
-    async def monitor_loop():
-        while True:
-            try:
-                for user_id, channel_name in list(db.get("auto_channels", {}).items()):
-                    accounts = db.get("accounts", {}).get(user_id, [])
-                    if not accounts or not channel_name:
-                        continue
-                    
-                    # Connect with the first account to scan for live call
-                    client = TelegramClient(StringSession(accounts[0]["session"]), API_ID, API_HASH)
-                    try:
-                        await client.connect()
-                        from telethon import functions as tl_functions
-                        entity = await client.get_entity(channel_name)
-                        
-                        # Direct full channel info fetch
-                        full_channel = await client(tl_functions.channels.GetFullChannelRequest(entity))
-                        
-                        if full_channel and full_channel.full_chat and full_channel.full_chat.call:
-                            call_obj = full_channel.full_chat.call
-                            
-                            # Double check group call details to ensure it's actively broadcasting
-                            try:
-                                group_call_res = await client(GetGroupCallRequest(call=call_obj, limit=1))
-                                if group_call_res:
-                                    input_call = InputGroupCall(id=call_obj.id, access_hash=call_obj.access_hash)
-                                    
-                                    # Launch join routine for all accounts
-                                    for acc in accounts:
-                                        try:
-                                            ac_client = TelegramClient(StringSession(acc["session"]), API_ID, API_HASH)
-                                            await ac_client.connect()
-                                            me = await ac_client.get_me()
-                                            
-                                            try:
-                                                await ac_client(JoinChannelRequest(entity))
-                                            except:
-                                                pass
-                                            
-                                            await ac_client(JoinGroupCallRequest(
-                                                call=input_call,
-                                                params=DataJSON(data="{}"),
-                                                muted=True,
-                                                join_as=me
-                                            ))
-                                            await ac_client.disconnect()
-                                        except Exception as inner_e:
-                                            logger.error(f"Auto-join error for {acc['phone']}: {inner_e}")
-                                    
-                                    # Sleep for 10 minutes to avoid repeated triggering on the same live stream session
-                                    await asyncio.sleep(600)
-                            except Exception as gc_err:
-                                logger.error(f"Group call check error: {gc_err}")
-                                
-                    except Exception as e:
-                        logger.error(f"Monitor check error for @{channel_name}: {e}")
-                    finally:
-                        if client.is_connected():
-                            await client.disconnect()
-            except Exception as outer_e:
-                logger.error(f"Background monitor loop error: {outer_e}")
-            
-            await asyncio.sleep(20) # Check every 20 seconds
-
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    loop.run_until_complete(monitor_loop())
-
-# ========== OTHER HANDLERS ==========
-
-@bot.callback_query_handler(func=lambda call: call.data == "my_accounts")
-def cb_accounts(call):
-    accounts = db["accounts"].get(str(call.from_user.id), [])
-    account_list = ""
-    for i, acc in enumerate(accounts, 1):
-        account_list += f"\n{i}. {acc['phone']} - {acc.get('name', 'Unknown')}"
-    bot.edit_message_text(
-        f"👥 Total: {len(accounts)}{account_list}",
-        chat_id=call.from_user.id,
-        message_id=call.message.message_id,
-        reply_markup=get_main_menu()
-    )
-    bot.answer_callback_query(call.id)
-
-@bot.callback_query_handler(func=lambda call: call.data == "help")
-def cb_help(call):
-    bot.edit_message_text("📚 Help: Add Number, Manual Stream, Auto Stream Setup, My Accounts", chat_id=call.from_user.id, message_id=call.message.message_id, reply_markup=get_main_menu())
-    bot.answer_callback_query(call.id)
-
-@bot.callback_query_handler(func=lambda call: call.data == "cancel")
-def cb_cancel(call):
-    db["states"][str(call.from_user.id)] = "idle"
-    client_data = active_clients.pop(str(call.from_user.id), None)
-    if client_data:
-        try:
-            asyncio.run_coroutine_threadsafe(client_data["client"].disconnect(), telethon_loop)
-        except:
-            pass
-    save_db()
-    bot.edit_message_text("❌ Cancelled.", chat_id=call.from_user.id, message_id=call.message.message_id, reply_markup=get_main_menu())
-    bot.answer_callback_query(call.id)
-
-def run_bot():
-    logger.info("Combo Bot starting...")
+def save_state():
     try:
-        bot_info = bot.get_me()
-        logger.info(f"Logged in as @{bot_info.username}")
-        bot.infinity_polling(timeout=10, long_polling_timeout=5, skip_pending=True)
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(STATE, f, ensure_ascii=False, indent=2)
     except Exception as e:
-        logger.critical(f"Critical error: {e}")
+        print(f"[STATE SAVE ERROR] {e}")
+
+
+def load_state():
+    global STATE
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                STATE.update({k: v for k, v in data.items() if v is not None})
+        except Exception as e:
+            print(f"[STATE LOAD ERROR] {e}")
+
+
+def is_admin(user_id: int) -> bool:
+    if not ADMIN_USER_IDS:
+        ADMIN_USER_IDS.add(user_id)
+        return True
+    return user_id in ADMIN_USER_IDS
+
+
+async def register_user_client_handlers():
+    """user_client पर offline auto-reply हैंडलर पंजीकृत करें (डुप्लीकेट से बचें)।"""
+    if not user_client:
+        return
+    user_client.remove_event_handler(offline_reply_handler)
+    user_client.add_event_handler(
+        offline_reply_handler, events.NewMessage(incoming=True)
+    )
+
+
+async def offline_reply_handler(event):
+    """निजी संदेश आने पर offline संदेश के साथ जवाब दें।"""
+    if not event.is_private:
+        return
+    if event.out:
+        return
+    if not STATE.get("offline_reply_enabled", False):
+        return
+
+    sender = await event.get_sender()
+    me = await user_client.get_me()
+    if not sender or sender.bot or sender.id == me.id:
+        return
+
+    now = asyncio.get_event_loop().time()
+    last = offline_replied.get(sender.id, 0)
+    if now - last < OFFLINE_REPLY_COOLDOWN:
+        return
+
+    await asyncio.sleep(float(STATE["dm_delay"]))
+    try:
+        await event.reply(STATE["offline_message"])
+        offline_replied[sender.id] = now
+        print(f"[OFFLINE REPLY] {sender.id} को offline संदेश भेजा गया")
+    except FloodWaitError as e:
+        print(f"[OFFLINE FLOODWAIT] {e.seconds}s इंतज़ार")
+        await asyncio.sleep(e.seconds + 1)
+    except Exception as e:
+        print(f"[OFFLINE REPLY FAILED] {sender.id}: {e}")
+
+
+async def set_active_user_client(string_session: str) -> tuple[bool, str]:
+    global user_client
+    string_session = (string_session or "").strip()
+    if not string_session:
+        return False, "Session खाली है।"
+
+    new_client = TelegramClient(StringSession(string_session), API_ID, API_HASH)
+    await new_client.connect()
+    if not await new_client.is_user_authorized():
+        await new_client.disconnect()
+        return False, "Session authorized नहीं है।"
+
+    if user_client:
+        try:
+            await user_client.disconnect()
+        except Exception:
+            pass
+
+    user_client = new_client
+    STATE["string_session"] = string_session
+    save_state()
+
+    await register_user_client_handlers()
+
+    me = await user_client.get_me()
+    return True, f"✅ Logged in as: {me.first_name} ({me.id})"
+
+
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message:
+        return
+    await update.message.reply_text(
+        f"👋 *{TITLE}*\n"
+        f"`/login` — लॉगिन शुरू करें\n"
+        f"`/setsession <string>` — StringSession सेट करें\n"
+        f"`/setmsg <text>` — Welcome मैसेज सेट करें\n"
+        f"`/setofflinemsg <text>` — Offline मैसेज सेट करें\n"
+        f"`/setjoinmsg <text>` — Join request मैसेज सेट करें\n"
+        f"`/offlinereply` — Offline auto-reply चालू/बंद करें\n"
+        f"`/joindm` — Join request पर DM चालू/बंद करें\n"
+        f"`/status` — स्टेटस देखें\n"
+        f"`/cancel` — लॉगिन रद्द करें",
+        parse_mode="Markdown",
+    )
+
+
+async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or not is_admin(user.id) or not update.message:
+        return
+
+    logged_in = False
+    who = "Not logged in"
+    if user_client and user_client.is_connected() and await user_client.is_user_authorized():
+        me = await user_client.get_me()
+        logged_in = True
+        who = f"{me.first_name} ({me.id})"
+
+    await update.message.reply_text(
+        f"📊 *{TITLE} Status*\n"
+        f"• User ID Login: `{'Active' if logged_in else 'Inactive'}` ({who})\n"
+        f"• Delay: `{STATE['dm_delay']}s`\n"
+        f"• Offline Auto-Reply: `{'ON' if STATE.get('offline_reply_enabled') else 'OFF'}`\n"
+        f"• Join Request DM: `{'ON' if STATE.get('join_dm_enabled') else 'OFF'}`\n"
+        f"• Welcome Msg:\n{STATE['welcome_message']}\n"
+        f"• Offline Msg:\n{STATE['offline_message']}\n"
+        f"• Join Msg:\n{STATE['join_message']}",
+        parse_mode="Markdown",
+    )
+
+
+async def set_session_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    if not is_admin(user.id):
+        await update.message.reply_text("❌ सिर्फ़ Admin सेशन सेट कर सकता है।")
+        return
+
+    raw_session = " ".join(context.args).strip()
+    if not raw_session:
+        await update.message.reply_text("इस्तेमाल: `/setsession <your_string_session>`")
+        return
+
+    try:
+        ok, info = await set_active_user_client(raw_session)
+        await update.message.reply_text(info)
+    except Exception as e:
+        await update.message.reply_text(f"❌ Session Error: `{e}`", parse_mode="Markdown")
+
+
+async def login_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    if not is_admin(user.id):
+        await update.message.reply_text("❌ सिर्फ़ Admin ही लॉगिन कर सकता है।")
+        return
+
+    old = pending_logins.get(user.id)
+    if old and old.get("client"):
+        try:
+            await old["client"].disconnect()
+        except Exception:
+            pass
+
+    client = TelegramClient(StringSession(), API_ID, API_HASH)
+    await client.connect()
+
+    pending_logins[user.id] = {
+        "step": "phone",
+        "client": client,
+    }
+    await update.message.reply_text(
+        "📱 अपना **Phone Number** (country code के साथ, जैसे `+919876543210`) भेजें:",
+        parse_mode="Markdown",
+    )
+
+
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    pending = pending_logins.pop(user.id, None)
+    if pending and pending.get("client"):
+        try:
+            await pending["client"].disconnect()
+        except Exception:
+            pass
+    await update.message.reply_text("✅ प्रक्रिया रद्द कर दी गई।")
+
+
+async def set_msg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    if not is_admin(user.id):
+        await update.message.reply_text("❌ सिर्फ़ Admin मैसेज बदल सकता है।")
+        return
+
+    new_msg = " ".join(context.args).strip()
+    if not new_msg:
+        await update.message.reply_text("इस्तेमाल: `/setmsg Thanks for joining {first_name}!`")
+        return
+
+    STATE["welcome_message"] = new_msg
+    save_state()
+    await update.message.reply_text(f"✅ नया Welcome मैसेज सेट हो गया:\n\n{STATE['welcome_message']}")
+
+
+async def set_offline_msg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    if not is_admin(user.id):
+        await update.message.reply_text("❌ सिर्फ़ Admin मैसेज बदल सकता है।")
+        return
+
+    new_msg = " ".join(context.args).strip()
+    if not new_msg:
+        await update.message.reply_text(
+            "इस्तेमाल: `/setofflinemsg Owner अभी offline है, कृपया बाद में संपर्क करें`"
+        )
+        return
+
+    STATE["offline_message"] = new_msg
+    save_state()
+    await update.message.reply_text(f"✅ नया Offline मैसेज सेट हो गया:\n\n{STATE['offline_message']}")
+
+
+async def set_join_msg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    if not is_admin(user.id):
+        await update.message.reply_text("❌ सिर्फ़ Admin मैसेज बदल सकता है।")
+        return
+
+    new_msg = " ".join(context.args).strip()
+    if not new_msg:
+        await update.message.reply_text(
+            "इस्तेमाल: `/setjoinmsg नमस्ते {first_name}! {channel} में जॉइन करने के लिए धन्यवाद`"
+        )
+        return
+
+    STATE["join_message"] = new_msg
+    save_state()
+    await update.message.reply_text(f"✅ नया Join मैसेज सेट हो गया:\n\n{STATE['join_message']}")
+
+
+async def toggle_offline_reply_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    if not is_admin(user.id):
+        await update.message.reply_text("❌ सिर्फ़ Admin यह बदल सकता है।")
+        return
+
+    if not user_client or not await user_client.is_user_authorized():
+        await update.message.reply_text("⚠️ पहले अपना खाता लॉगिन करें (`/login` या `/setsession`).")
+        return
+
+    STATE["offline_reply_enabled"] = not STATE.get("offline_reply_enabled", False)
+    save_state()
+    status = "चालू ✅" if STATE["offline_reply_enabled"] else "बंद ❌"
+    await update.message.reply_text(f"Offline स्वचालित उत्तर: {status}")
+
+
+async def toggle_join_dm_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    if not is_admin(user.id):
+        await update.message.reply_text("❌ सिर्फ़ Admin यह बदल सकता है।")
+        return
+
+    if not user_client or not await user_client.is_user_authorized():
+        await update.message.reply_text("⚠️ पहले अपना खाता लॉगिन करें (`/login` या `/setsession`).")
+        return
+
+    STATE["join_dm_enabled"] = not STATE.get("join_dm_enabled", False)
+    save_state()
+    status = "चालू ✅" if STATE["join_dm_enabled"] else "बंद ❌"
+    await update.message.reply_text(
+        f"Join Request पर DM: {status}\n\n"
+        f"⚠️ ध्यान दें: यह सुविधा आपके व्यक्तिगत खाते को स्पैम रिपोर्ट से प्रतिबंधित कर सकती है। "
+        f"केवल कम लोगों पर, स्पष्ट संदेश के साथ उपयोग करें।"
+    )
+
+
+async def text_input_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.text:
+        return
+    user = update.effective_user
+    if not user or user.id not in pending_logins:
+        return
+
+    flow = pending_logins[user.id]
+    step = flow["step"]
+    client: TelegramClient = flow["client"]
+    text = update.message.text.strip()
+
+    try:
+        if step == "phone":
+            phone = text.replace(" ", "")
+            if not client.is_connected():
+                await client.connect()
+
+            sent = await client.send_code_request(phone)
+            delivery_type = type(sent.type).__name__
+            flow["phone"] = phone
+            flow["phone_code_hash"] = sent.phone_code_hash
+            flow["step"] = "otp"
+
+            print(f"[LOGIN DEBUG] Phone={phone} | Type={delivery_type} | Hash={sent.phone_code_hash}")
+            await update.message.reply_text(
+                f"🔐 Code request processed.\n"
+                f"• Delivery Type: `{delivery_type}`\n"
+                f"अपना OTP भेजें (रिक्त स्थान के साथ, जैसे `1 2 3 4 5`, ताकि Telegram इसे साझा कोड न समझे):",
+                parse_mode="Markdown",
+            )
+
+        elif step == "otp":
+            otp = text.replace(" ", "").replace("-", "")
+            try:
+                await client.sign_in(
+                    phone=flow["phone"],
+                    code=otp,
+                    phone_code_hash=flow.get("phone_code_hash"),
+                )
+            except SessionPasswordNeededError:
+                flow["step"] = "2fa"
+                await update.message.reply_text("🔑 **2FA Password** भेजें:")
+                return
+
+            saved_str = client.session.save()
+            pending_logins.pop(user.id, None)
+            await client.disconnect()
+
+            ok, info = await set_active_user_client(saved_str)
+            await update.message.reply_text(f"{info}\n\nSession:\n`{saved_str}`", parse_mode="Markdown")
+
+        elif step == "2fa":
+            await client.sign_in(password=text)
+            saved_str = client.session.save()
+            pending_logins.pop(user.id, None)
+            await client.disconnect()
+
+            ok, info = await set_active_user_client(saved_str)
+            await update.message.reply_text(f"{info}\n\nSession:\n`{saved_str}`", parse_mode="Markdown")
+
+    except Exception as e:
+        pending_logins.pop(user.id, None)
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        print(f"[LOGIN ERROR] {type(e).__name__}: {e}")
+        await update.message.reply_text(
+            f"❌ Login Error (`{type(e).__name__}`): `{e}`",
+            parse_mode="Markdown",
+        )
+
+
+async def send_dm_from_user_id(target_user_id: int, text: str):
+    global user_client
+    if not user_client:
+        print("[USER DM FAILED] Koi User ID logged in nahi hai.")
+        return
+
+    async with dm_lock:
+        try:
+            if not user_client.is_connected():
+                await user_client.connect()
+
+            await user_client.send_message(target_user_id, text)
+            print(f"[USER DM SENT] ({TITLE}) User ID -> {target_user_id}")
+            await asyncio.sleep(float(STATE["dm_delay"]))
+
+        except FloodWaitError as e:
+            print(f"[USER FLOODWAIT] {e.seconds}s wait kar raha hai...")
+            await asyncio.sleep(e.seconds + 1)
+        except Exception as e:
+            print(f"[USER DM FAILED] Target {target_user_id}: {e}")
+
+
+async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    req = update.chat_join_request
+    if not req:
+        return
+
+    # स्विच जांचें: join request पर DM भेजना चालू है या नहीं
+    if not STATE.get("join_dm_enabled", False):
+        print(f"[JOIN REQUEST] {req.from_user.id} की रिक्वेस्ट आई, लेकिन join DM बंद है।")
+        return
+
+    user = req.from_user
+    chat = req.chat
+    template = STATE["join_message"]
+
+    try:
+        msg = template.format(
+            name=user.full_name or "User",
+            first_name=user.first_name or "User",
+            channel=chat.title or "Channel",
+            title=TITLE,
+        )
+    except Exception:
+        msg = template
+
+    asyncio.create_task(send_dm_from_user_id(user.id, msg))
+
+
+# --- Render Web Server ---
+async def health_handler(request: web.Request) -> web.Response:
+    return web.Response(text=f"{TITLE} is running!")
+
+
+async def start_web_server():
+    app_web = web.Application()
+    app_web.router.add_get("/", health_handler)
+    app_web.router.add_get("/health", health_handler)
+
+    runner = web.AppRunner(app_web)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    print(f"[WEB] {TITLE} listening on port {PORT}")
+
+
+async def main():
+    load_state()
+    await start_web_server()
+
+    if STATE.get("string_session"):
+        ok, info = await set_active_user_client(STATE["string_session"])
+        print(f"[STARTUP SESSION] {info}")
+
+    tg_app = ApplicationBuilder().token(BOT_TOKEN).build()
+    tg_app.add_handler(CommandHandler("start", start_cmd))
+    tg_app.add_handler(CommandHandler("status", status_cmd))
+    tg_app.add_handler(CommandHandler("login", login_cmd))
+    tg_app.add_handler(CommandHandler("setsession", set_session_cmd))
+    tg_app.add_handler(CommandHandler("cancel", cancel_cmd))
+    tg_app.add_handler(CommandHandler("setmsg", set_msg_cmd))
+    tg_app.add_handler(CommandHandler("setofflinemsg", set_offline_msg_cmd))
+    tg_app.add_handler(CommandHandler("setjoinmsg", set_join_msg_cmd))
+    tg_app.add_handler(CommandHandler("offlinereply", toggle_offline_reply_cmd))
+    tg_app.add_handler(CommandHandler("joindm", toggle_join_dm_cmd))
+    tg_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_input_handler))
+    tg_app.add_handler(ChatJoinRequestHandler(handle_join_request))
+
+    await tg_app.initialize()
+    await tg_app.start()
+    await tg_app.updater.start_polling(
+        allowed_updates=["message", "chat_join_request"]
+    )
+    print(f"[BOT] {TITLE} ready!")
+
+    try:
+        while True:
+            await asyncio.sleep(3600)
+    finally:
+        await tg_app.updater.stop()
+        await tg_app.stop()
+        await tg_app.shutdown()
+        if user_client:
+            await user_client.disconnect()
+
 
 if __name__ == "__main__":
-    bot_thread = threading.Thread(target=run_bot, daemon=True)
-    bot_thread.start()
-    
-    monitor_thread = threading.Thread(target=background_auto_stream_monitor, daemon=True)
-    monitor_thread.start()
-    
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+    asyncio.run(main())
