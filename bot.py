@@ -14,10 +14,10 @@ from telethon.tl.functions.phone import JoinGroupCallRequest, GetGroupCallReques
 from telethon.tl.types import DataJSON, InputGroupCall
 from flask import Flask
 
-BOT_TOKEN = "8703196612:AAFxI0S5wpNUWCqNSvL503xO4SC_WkKzLtE"
-ADMIN_ID = 7374203179
-API_ID = 35055508
-API_HASH = "e5b9b02c6a3e789158d243fd2a0e24b4"
+BOT_TOKEN = "8886140704:AAHmpPYtpWvwpjJJQlaDKJ-roH23b72OLX8"
+ADMIN_ID = 6783055606
+API_ID = 37344308
+API_HASH = "9d7572be2c44f726721ab4d1ba2e2bcd"
 
 app = Flask(__name__)
 
