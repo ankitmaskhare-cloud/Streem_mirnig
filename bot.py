@@ -3,6 +3,7 @@ import json
 import logging
 import threading
 import random
+import requests
 from flask import Flask
 import telebot
 from telebot import types
@@ -13,6 +14,7 @@ from telebot.types import MessageEntity
 # ═════════════════════════════════════════════
 BOT_TOKEN = "9203167259:AAEpEgaUJP3f39mpAAUM3oOMHGeS2obBgqA"
 ADMIN_IDS = [8498419947, 6862525056]
+API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 DATA_FILE = os.path.join(os.getcwd(), "data.json")
 
@@ -106,91 +108,173 @@ def convert_premium_emojis(text: str):
     return text, entities
 
 # ═════════════════════════════════════════════
-# SEND HELPERS
-# ═════════════════════════════════════════════
-def send_premium(chat_id: int, text: str, reply_markup=None) -> bool:
-    try:
-        clean, ents = convert_premium_emojis(text)
-        if ents:
-            bot.send_message(chat_id, clean, entities=ents, reply_markup=reply_markup, disable_web_page_preview=True)
-        else:
-            bot.send_message(chat_id, clean, reply_markup=reply_markup, disable_web_page_preview=True)
-        return True
-    except Exception as e:
-        logger.warning(f"send_premium {chat_id}: {e}")
-        return False
-
-def send_media_premium(chat_id: int, msg: types.Message, method: str, reply_markup=None) -> bool:
-    try:
-        caption = msg.caption or ""
-        clean_cap, cap_ents = convert_premium_emojis(caption)
-
-        if method == "photo":
-            bot.send_photo(chat_id, msg.photo[-1].file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None, reply_markup=reply_markup)
-        elif method == "video":
-            bot.send_video(chat_id, msg.video.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None, supports_streaming=True, reply_markup=reply_markup)
-        elif method == "document":
-            bot.send_document(chat_id, msg.document.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None, reply_markup=reply_markup)
-        elif method == "voice":
-            bot.send_voice(chat_id, msg.voice.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None, reply_markup=reply_markup)
-        elif method == "audio":
-            bot.send_audio(chat_id, msg.audio.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None, reply_markup=reply_markup)
-        elif method == "animation":
-            bot.send_animation(chat_id, msg.animation.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None, reply_markup=reply_markup)
-        elif method == "sticker":
-            bot.send_sticker(chat_id, msg.sticker.file_id, reply_markup=reply_markup)
-        return True
-    except Exception as e:
-        logger.warning(f"send_media {chat_id}: {e}")
-        return False
-
-def deliver_message(to_chat: int, msg: types.Message, reply_markup=None) -> bool:
-    try:
-        if msg.text:
-            return send_premium(to_chat, msg.text, reply_markup=reply_markup)
-        elif msg.photo: return send_media_premium(to_chat, msg, "photo", reply_markup)
-        elif msg.video: return send_media_premium(to_chat, msg, "video", reply_markup)
-        elif msg.document: return send_media_premium(to_chat, msg, "document", reply_markup)
-        elif msg.voice: return send_media_premium(to_chat, msg, "voice", reply_markup)
-        elif msg.audio: return send_media_premium(to_chat, msg, "audio", reply_markup)
-        elif msg.animation: return send_media_premium(to_chat, msg, "animation", reply_markup)
-        elif msg.sticker: return send_media_premium(to_chat, msg, "sticker", reply_markup)
-        return False
-    except Exception as e:
-        logger.warning(f"deliver {to_chat}: {e}")
-        return False
-
-# ═════════════════════════════════════════════
-# BUTTON PARSER (broadcast ke liye)
+# BUTTON PARSER — Text | URL/color/row:X
 # ═════════════════════════════════════════════
 def parse_buttons(text: str) -> list:
-    """har line me 'Text | URL' — list of dicts return karta hai"""
+    """har line parse karta hai: Text | URL/color/row:X"""
     btns = []
     if not text:
         return btns
+    color_map = {"blue": "primary", "green": "success", "red": "danger",
+                 "primary": "primary", "success": "success", "danger": "danger"}
     for line in text.strip().split("\n"):
         if "|" not in line:
             continue
         parts = line.split("|", 1)
         t = parts[0].strip()
-        u = parts[1].strip()
-        if not t or not u:
+        rest = parts[1].strip()
+        if not t or not rest:
             continue
-        # basic url check
-        if not (u.startswith("http://") or u.startswith("https://") or u.startswith("tg://")):
+
+        color = None
+        row = 0
+        # row nikaalo
+        if "/row:" in rest:
+            up = rest.rsplit("/row:", 1)
+            rest = up[0].strip()
+            try:
+                row = int(up[1].strip())
+            except:
+                row = 0
+        # color nikaalo
+        if "/color:" in rest:
+            up = rest.rsplit("/color:", 1)
+            rest = up[0].strip()
+            color = color_map.get(up[1].strip().lower())
+        else:
+            # shortcut format: URL/blue (last piece)
+            if rest.count("/") >= 3:  # http:// ya https:// ke baad /
+                maybe = rest.rsplit("/", 1)
+                if maybe[1].lower() in color_map:
+                    rest = maybe[0]
+                    color = color_map[maybe[1].lower()]
+
+        url = rest.strip()
+        if not (url.startswith("http://") or url.startswith("https://") or url.startswith("tg://")):
             continue
-        btns.append({"text": t, "url": u})
-        if len(btns) >= 5:
+        btns.append({"text": t, "url": url, "color": color, "row": row})
+        if len(btns) >= 10:
             break
     return btns
 
-def build_kb_from_list(btns: list):
+def build_raw_keyboard(btns: list) -> dict | None:
+    """raw API ke liye inline_keyboard JSON banata hai — style + row support"""
     if not btns:
         return None
-    kb = types.InlineKeyboardMarkup(row_width=1)
+    rows = {}
     for b in btns:
-        kb.add(types.InlineKeyboardButton(b["text"], url=b["url"]))
-    return kb
+        r = b.get("row", 0)
+        rows.setdefault(r, [])
+        item = {"text": b["text"], "url": b["url"]}
+        if b.get("color"):
+            item["style"] = b["color"]
+        rows[r].append(item)
+    keyboard = [rows[k] for k in sorted(rows.keys())]
+    return {"inline_keyboard": keyboard}
+
+# ═════════════════════════════════════════════
+# RAW SEND — direct API call, style + row support
+# ═════════════════════════════════════════════
+def raw_send(chat_id: int, method: str, payload: dict) -> bool:
+    try:
+        payload["chat_id"] = chat_id
+        r = requests.post(f"{API_URL}/{method}", json=payload, timeout=20)
+        if r.status_code != 200:
+            logger.warning(f"raw_send {method} {r.status_code}: {r.text[:200]}")
+            return False
+        return True
+    except Exception as e:
+        logger.warning(f"raw_send {method}: {e}")
+        return False
+
+def send_premium(chat_id: int, text: str, reply_markup=None, raw_kb: dict = None) -> bool:
+    """text bhejta hai premium emoji + optional raw keyboard"""
+    try:
+        clean, ents = convert_premium_emojis(text)
+        payload = {
+            "text": clean,
+            "disable_web_page_preview": True,
+        }
+        if ents:
+            payload["entities"] = [{
+                "type": "custom_emoji",
+                "offset": e.offset,
+                "length": e.length,
+                "custom_emoji_id": e.custom_emoji_id,
+            } for e in ents]
+        if raw_kb:
+            payload["reply_markup"] = raw_kb
+        elif reply_markup:
+            # fallback: telebot keyboard -> try to json
+            payload["reply_markup"] = {
+                "inline_keyboard": [[{"text": b.text, "url": b.url} for b in row]
+                                    for row in reply_markup.keyboard]
+            }
+        return raw_send(chat_id, "sendMessage", payload)
+    except Exception as e:
+        logger.warning(f"send_premium {chat_id}: {e}")
+        return False
+
+def send_media_raw(chat_id: int, msg: types.Message, method: str, raw_kb: dict = None) -> bool:
+    try:
+        caption = msg.caption or ""
+        clean_cap, cap_ents = convert_premium_emojis(caption)
+        payload = {"caption": clean_cap}
+        if cap_ents:
+            payload["caption_entities"] = [{
+                "type": "custom_emoji",
+                "offset": e.offset,
+                "length": e.length,
+                "custom_emoji_id": e.custom_emoji_id,
+            } for e in cap_ents]
+
+        if method == "photo":
+            payload["photo"] = msg.photo[-1].file_id
+            api_method = "sendPhoto"
+        elif method == "video":
+            payload["video"] = msg.video.file_id
+            payload["supports_streaming"] = True
+            api_method = "sendVideo"
+        elif method == "document":
+            payload["document"] = msg.document.file_id
+            api_method = "sendDocument"
+        elif method == "voice":
+            payload["voice"] = msg.voice.file_id
+            api_method = "sendVoice"
+        elif method == "audio":
+            payload["audio"] = msg.audio.file_id
+            api_method = "sendAudio"
+        elif method == "animation":
+            payload["animation"] = msg.animation.file_id
+            api_method = "sendAnimation"
+        elif method == "sticker":
+            payload["sticker"] = msg.sticker.file_id
+            api_method = "sendSticker"
+        else:
+            return False
+
+        if raw_kb:
+            payload["reply_markup"] = raw_kb
+        return raw_send(chat_id, api_method, payload)
+    except Exception as e:
+        logger.warning(f"send_media_raw {chat_id}: {e}")
+        return False
+
+def deliver_message(to_chat: int, msg: types.Message, raw_kb: dict = None) -> bool:
+    try:
+        if msg.text:
+            return send_premium(to_chat, msg.text, raw_kb=raw_kb)
+        elif msg.photo: return send_media_raw(to_chat, msg, "photo", raw_kb)
+        elif msg.video: return send_media_raw(to_chat, msg, "video", raw_kb)
+        elif msg.document: return send_media_raw(to_chat, msg, "document", raw_kb)
+        elif msg.voice: return send_media_raw(to_chat, msg, "voice", raw_kb)
+        elif msg.audio: return send_media_raw(to_chat, msg, "audio", raw_kb)
+        elif msg.animation: return send_media_raw(to_chat, msg, "animation", raw_kb)
+        elif msg.sticker: return send_media_raw(to_chat, msg, "sticker", raw_kb)
+        return False
+    except Exception as e:
+        logger.warning(f"deliver {to_chat}: {e}")
+        return False
 
 # ═════════════════════════════════════════════
 # KEYBOARDS
@@ -300,9 +384,7 @@ def on_callback(c: types.CallbackQuery):
         except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=back_kb())
         return
 
-    # ── broadcast: buttons ke saath / bina ──
     if cb == "bc_with_buttons":
-        # saved message + buttons maango
         st = states.get(uid, {})
         if st.get("mode") != "broadcast_buttons_wait":
             return
@@ -311,9 +393,10 @@ def on_callback(c: types.CallbackQuery):
         txt = (
             "🔘 <b>BUTTONS BHEJ</b>\n\n"
             "format:\n"
-            "<code>Text 1 | https://url1.com\n"
-            "Text 2 | https://url2.com</code>\n\n"
-            "max 5 buttons."
+            "<code>Text 1 | https://url1.com/blue/row:1\n"
+            "Text 2 | https://url2.com/green/row:1\n"
+            "Text 3 | https://url3.com/red/row:2</code>\n\n"
+            "row same = ek hi line me. color: blue/green/red (optional)."
         )
         try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=cancel_kb())
         except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=cancel_kb())
@@ -409,13 +492,15 @@ def on_callback(c: types.CallbackQuery):
 # BROADCAST EXECUTOR
 # ═════════════════════════════════════════════
 def do_broadcast(admin_uid: int, chat_id: int, saved_msg: types.Message, btns: list):
-    kb = build_kb_from_list(btns)
+    raw_kb = build_raw_keyboard(btns)
     users = list(data["users"])
     send_premium(chat_id, f"📢 broadcasting to {len(users)} users...")
     sent = failed = 0
     for u in users:
-        if deliver_message(u, saved_msg, reply_markup=kb): sent += 1
-        else: failed += 1
+        if deliver_message(u, saved_msg, raw_kb=raw_kb):
+            sent += 1
+        else:
+            failed += 1
     report = f"✅ sent: {sent}"
     if failed: report += f"\n❌ failed: {failed}"
     send_premium(chat_id, report)
@@ -461,9 +546,7 @@ def admin_state_handler(m: types.Message):
         deliver_message(target, m)
         return
 
-    # ── broadcast: message mila, ab buttons puchega ──
     if mode == "broadcast_wait_msg":
-        # saved message rखo, buttons puchega
         states[uid] = {"mode": "broadcast_buttons_wait", "saved_msg": m}
         kb = types.InlineKeyboardMarkup(row_width=2)
         kb.add(
@@ -477,7 +560,6 @@ def admin_state_handler(m: types.Message):
         )
         return
 
-    # ── broadcast: buttons input mila, ab bhej ──
     if mode == "broadcast_buttons_input":
         saved_msg = st.get("saved_msg")
         if not saved_msg:
@@ -488,7 +570,8 @@ def admin_state_handler(m: types.Message):
         if not btns:
             send_premium(
                 m.chat.id,
-                "❌ koi valid button nahi mila.\nformat: <code>Text | https://url.com</code>"
+                "❌ koi valid button nahi mila.\n"
+                "format: <code>Text | https://url.com/blue/row:1</code>"
             )
             return
         states.pop(uid, None)
