@@ -11,8 +11,8 @@ from telebot.types import MessageEntity
 # ═════════════════════════════════════════════
 # CONFIG
 # ═════════════════════════════════════════════
-BOT_TOKEN = "9203167259:AAEpEgaUJP3f39mpAAUM3oOMHGeS2obBgqA"
-ADMIN_IDS = [8498419947, 6862525056]
+BOT_TOKEN = "8959838309:AAGPk1ohRDizLkHDkWI1cAGG_9BFgUxTUhE"
+ADMIN_IDS = [6862525056]
 
 DATA_FILE = os.path.join(os.getcwd(), "data.json")
 
@@ -24,37 +24,11 @@ logger = logging.getLogger(__name__)
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True)
 
-# ═════════════════════════════════════════════
-# DEFAULT PREMIUM EMOJIS (20)
-# ═════════════════════════════════════════════
-DEFAULT_PREMIUM_EMOJI_MAP = {
-    "✅": ["6113743365826677162"],
-    "📢": ["5931641120458018914"],
-    "🔥": ["6332589971240655050"],
-    "🚀": ["6332241232781121574"],
-    "👑": ["5816539591812845173"],
-    "💎": ["6204123844400124499"],
-    "⭐": ["6138574830917655563"],
-    "📌": ["6068848489293422081"],
-    "📥": ["6330021121236145815"],
-    "🎁": ["6093372095423585554"],
-    "❤️‍🔥": ["6242105356890151132"],
-    "😂": ["6246887506621507085"],
-    "😍": ["6242440158180808121"],
-    "🥰": ["6242062076504709224"],
-    "😉": ["6242158090498610126"],
-    "👀": ["6053362469311617342"],
-    "🌹": ["6278173680493137560"],
-    "🚨": ["6334665239308537561"],
-    "🧠": ["6271505894089952985"],
-    "🔗": ["6116012762121377264"],
-}
-
 DEFAULT_DATA = {
     "users": [],
     "req_users": [],
     "join_message": "hello! aapne join request bheji hai, admin jald approve karega.",
-    "premium_emoji_map": DEFAULT_PREMIUM_EMOJI_MAP,  # auto-learned emojis yahan save honge
+    "premium_emoji_map": {},
 }
 
 # ═════════════════════════════════════════════
@@ -68,13 +42,10 @@ def load_data() -> dict:
                 for k, v in DEFAULT_DATA.items():
                     if k not in d:
                         d[k] = v
-                # agar map khali ho to default bhar do
-                if not d.get("premium_emoji_map"):
-                    d["premium_emoji_map"] = DEFAULT_PREMIUM_EMOJI_MAP.copy()
                 return d
         except Exception as e:
             logger.error(f"load_data: {e}")
-    return {k: (v.copy() if isinstance(v, dict) else (v.copy() if isinstance(v, list) else v)) for k, v in DEFAULT_DATA.items()}
+    return {k: (v.copy() if isinstance(v, (dict, list)) else v) for k, v in DEFAULT_DATA.items()}
 
 def save_data():
     try:
@@ -104,14 +75,16 @@ def add_req_user(uid: int):
         save_data()
 
 # ═════════════════════════════════════════════
-# EMOJI CONVERTER (ab data["premium_emoji_map"] use karega)
+# EMOJI CONVERTER
 # ═════════════════════════════════════════════
 def convert_premium_emojis(text: str):
     if not text:
         return text, []
-    entities = []
     emoji_map = data.get("premium_emoji_map", {})
+    if not emoji_map:
+        return text, []
     
+    entities = []
     for plan_emoji, emoji_ids in emoji_map.items():
         start = 0
         while True:
@@ -200,6 +173,7 @@ def main_panel_kb() -> types.InlineKeyboardMarkup:
         types.InlineKeyboardButton("📊 Stats", callback_data="menu_stats"),
     )
     kb.add(types.InlineKeyboardButton("🧠 Learn Emoji", callback_data="menu_learn"))
+    kb.add(types.InlineKeyboardButton("🧹 Clear Emojis", callback_data="menu_clear_emoji"))
     return kb
 
 def back_kb() -> types.InlineKeyboardMarkup:
@@ -324,9 +298,40 @@ def on_callback(c: types.CallbackQuery):
         
     if cb == "menu_learn":
         states[uid] = {"mode": "learn_emoji"}
-        txt = "🧠 <b>LEARN EMOJI</b>\n\nAb jitne chahe premium emojis bhej de (ek sath bhi bhej sakta hai).\nBot unka ID nikal kar save kar lega.\n\nJab ho jaaye to ❌ Cancel dabao."
+        txt = "🧠 <b>LEARN EMOJI</b>\n\nAb jitne chahe premium emojis bhej de.\nBot unka ID nikal kar save kar lega.\n\nJab ho jaaye to ❌ Cancel dabao."
         try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=cancel_kb())
         except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=cancel_kb())
+        return
+
+    # ── clear emoji: confirmation ──
+    if cb == "menu_clear_emoji":
+        count = len(data.get("premium_emoji_map", {}))
+        if count == 0:
+            txt = "🧹 <b>CLEAR EMOJIS</b>\n\nabhi koi emoji saved nahi hai."
+            try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=back_kb())
+            except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=back_kb())
+            return
+        txt = (
+            f"🧹 <b>CLEAR EMOJIS</b>\n\n"
+            f"abhi <b>{count}</b> emoji saved hain.\n\n"
+            f"⚠️ ye sab delete ho jaayenge. pakka?"
+        )
+        kb = types.InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            types.InlineKeyboardButton("✅ Haan, delete", callback_data="clear_emoji_confirm"),
+            types.InlineKeyboardButton("❌ Nahi", callback_data="menu_main"),
+        )
+        try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+        except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    # ── clear emoji: actual delete ──
+    if cb == "clear_emoji_confirm":
+        data["premium_emoji_map"] = {}
+        save_data()
+        txt = "✅ saare premium emojis delete ho gaye.\n\nab naye se shuru kar sakta hai — 🧠 Learn Emoji se."
+        try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=back_kb())
+        except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=back_kb())
         return
 
 # ═════════════════════════════════════════════
@@ -384,7 +389,6 @@ def admin_state_handler(m: types.Message):
         return
         
     if mode == "learn_emoji":
-        # premium emoji entities nikalna
         if not m.entities:
             bot.send_message(m.chat.id, "❌ koi premium emoji nahi mila. premium emoji bhejo.")
             return
@@ -392,13 +396,11 @@ def admin_state_handler(m: types.Message):
         learned_count = 0
         for ent in m.entities:
             if ent.type == "custom_emoji":
-                # text me se emoji character nikaalo
                 utf16_text = m.text.encode('utf-16-le')
                 start = ent.offset * 2
                 length = ent.length * 2
                 emoji_char = utf16_text[start:start+length].decode('utf-16-le')
                 
-                # map me save karo
                 if "premium_emoji_map" not in data:
                     data["premium_emoji_map"] = {}
                 
