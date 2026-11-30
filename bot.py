@@ -24,16 +24,10 @@ logger = logging.getLogger(__name__)
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True)
 
-DEFAULT_DATA = {
-    "users": [],
-    "req_users": [],
-    "join_message": "hello! aapne join request bheji hai, admin jald approve karega.",
-}
-
 # ═════════════════════════════════════════════
-# 20 PREMIUM EMOJIS
+# DEFAULT PREMIUM EMOJIS (20)
 # ═════════════════════════════════════════════
-PREMIUM_EMOJI_MAP = {
+DEFAULT_PREMIUM_EMOJI_MAP = {
     "✅": ["6113743365826677162"],
     "📢": ["5931641120458018914"],
     "🔥": ["6332589971240655050"],
@@ -56,6 +50,13 @@ PREMIUM_EMOJI_MAP = {
     "🔗": ["6116012762121377264"],
 }
 
+DEFAULT_DATA = {
+    "users": [],
+    "req_users": [],
+    "join_message": "hello! aapne join request bheji hai, admin jald approve karega.",
+    "premium_emoji_map": DEFAULT_PREMIUM_EMOJI_MAP,  # auto-learned emojis yahan save honge
+}
+
 # ═════════════════════════════════════════════
 # STORAGE
 # ═════════════════════════════════════════════
@@ -67,10 +68,13 @@ def load_data() -> dict:
                 for k, v in DEFAULT_DATA.items():
                     if k not in d:
                         d[k] = v
+                # agar map khali ho to default bhar do
+                if not d.get("premium_emoji_map"):
+                    d["premium_emoji_map"] = DEFAULT_PREMIUM_EMOJI_MAP.copy()
                 return d
         except Exception as e:
             logger.error(f"load_data: {e}")
-    return {k: (v.copy() if isinstance(v, list) else v) for k, v in DEFAULT_DATA.items()}
+    return {k: (v.copy() if isinstance(v, dict) else (v.copy() if isinstance(v, list) else v)) for k, v in DEFAULT_DATA.items()}
 
 def save_data():
     try:
@@ -80,7 +84,6 @@ def save_data():
         logger.error(f"save_data: {e}")
 
 data = load_data()
-
 states: dict[int, dict] = {}
 notified_users = set()
 
@@ -101,13 +104,15 @@ def add_req_user(uid: int):
         save_data()
 
 # ═════════════════════════════════════════════
-# EMOJI CONVERTER
+# EMOJI CONVERTER (ab data["premium_emoji_map"] use karega)
 # ═════════════════════════════════════════════
 def convert_premium_emojis(text: str):
     if not text:
         return text, []
     entities = []
-    for plan_emoji, emoji_ids in PREMIUM_EMOJI_MAP.items():
+    emoji_map = data.get("premium_emoji_map", {})
+    
+    for plan_emoji, emoji_ids in emoji_map.items():
         start = 0
         while True:
             pos = text.find(plan_emoji, start)
@@ -123,58 +128,41 @@ def convert_premium_emojis(text: str):
                 custom_emoji_id=selected_id
             ))
             start = pos + len(plan_emoji)
+            
     entities.sort(key=lambda x: x.offset)
     return text, entities
 
 def send_premium(chat_id: int, text: str, reply_markup=None) -> bool:
-    """text me premium emoji convert karke bhejta hai"""
     try:
         clean, ents = convert_premium_emojis(text)
         if ents:
             bot.send_message(chat_id, clean, entities=ents,
-                             reply_markup=reply_markup,
-                             disable_web_page_preview=True)
+                             reply_markup=reply_markup, disable_web_page_preview=True)
         else:
             bot.send_message(chat_id, clean,
-                             reply_markup=reply_markup,
-                             disable_web_page_preview=True)
+                             reply_markup=reply_markup, disable_web_page_preview=True)
         return True
     except Exception as e:
         logger.warning(f"send_premium {chat_id}: {e}")
         return False
 
-def send_media_premium(chat_id: int, msg: types.Message,
-                       method: str = "photo") -> bool:
-    """media + premium caption bhejta hai"""
+def send_media_premium(chat_id: int, msg: types.Message, method: str = "photo") -> bool:
     try:
         caption = msg.caption or ""
         clean_cap, cap_ents = convert_premium_emojis(caption)
 
         if method == "photo":
-            bot.send_photo(chat_id, msg.photo[-1].file_id,
-                           caption=clean_cap,
-                           caption_entities=cap_ents if cap_ents else None)
+            bot.send_photo(chat_id, msg.photo[-1].file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
         elif method == "video":
-            bot.send_video(chat_id, msg.video.file_id,
-                           caption=clean_cap,
-                           caption_entities=cap_ents if cap_ents else None,
-                           supports_streaming=True)
+            bot.send_video(chat_id, msg.video.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None, supports_streaming=True)
         elif method == "document":
-            bot.send_document(chat_id, msg.document.file_id,
-                              caption=clean_cap,
-                              caption_entities=cap_ents if cap_ents else None)
+            bot.send_document(chat_id, msg.document.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
         elif method == "voice":
-            bot.send_voice(chat_id, msg.voice.file_id,
-                           caption=clean_cap,
-                           caption_entities=cap_ents if cap_ents else None)
+            bot.send_voice(chat_id, msg.voice.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
         elif method == "audio":
-            bot.send_audio(chat_id, msg.audio.file_id,
-                           caption=clean_cap,
-                           caption_entities=cap_ents if cap_ents else None)
+            bot.send_audio(chat_id, msg.audio.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
         elif method == "animation":
-            bot.send_animation(chat_id, msg.animation.file_id,
-                               caption=clean_cap,
-                               caption_entities=cap_ents if cap_ents else None)
+            bot.send_animation(chat_id, msg.animation.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
         elif method == "sticker":
             bot.send_sticker(chat_id, msg.sticker.file_id)
         return True
@@ -183,24 +171,16 @@ def send_media_premium(chat_id: int, msg: types.Message,
         return False
 
 def deliver_message(to_chat: int, msg: types.Message) -> bool:
-    """kisi bhi type ka message premium emoji ke saath bhejta hai"""
     try:
         if msg.text:
             return send_premium(to_chat, msg.text)
-        elif msg.photo:
-            return send_media_premium(to_chat, msg, "photo")
-        elif msg.video:
-            return send_media_premium(to_chat, msg, "video")
-        elif msg.document:
-            return send_media_premium(to_chat, msg, "document")
-        elif msg.voice:
-            return send_media_premium(to_chat, msg, "voice")
-        elif msg.audio:
-            return send_media_premium(to_chat, msg, "audio")
-        elif msg.animation:
-            return send_media_premium(to_chat, msg, "animation")
-        elif msg.sticker:
-            return send_media_premium(to_chat, msg, "sticker")
+        elif msg.photo: return send_media_premium(to_chat, msg, "photo")
+        elif msg.video: return send_media_premium(to_chat, msg, "video")
+        elif msg.document: return send_media_premium(to_chat, msg, "document")
+        elif msg.voice: return send_media_premium(to_chat, msg, "voice")
+        elif msg.audio: return send_media_premium(to_chat, msg, "audio")
+        elif msg.animation: return send_media_premium(to_chat, msg, "animation")
+        elif msg.sticker: return send_media_premium(to_chat, msg, "sticker")
         return False
     except Exception as e:
         logger.warning(f"deliver {to_chat}: {e}")
@@ -219,6 +199,7 @@ def main_panel_kb() -> types.InlineKeyboardMarkup:
         types.InlineKeyboardButton("⚙️ Join Message", callback_data="menu_joinmsg"),
         types.InlineKeyboardButton("📊 Stats", callback_data="menu_stats"),
     )
+    kb.add(types.InlineKeyboardButton("🧠 Learn Emoji", callback_data="menu_learn"))
     return kb
 
 def back_kb() -> types.InlineKeyboardMarkup:
@@ -246,14 +227,14 @@ def show_main_panel(chat_id: int, edit_msg_id: int | None = None, name: str = "A
         f"╚════════════════════════╝\n\n"
         f"👑 Admin: <b>{name}</b>\n"
         f"👥 Users: <b>{len(data['users'])}</b>\n"
-        f"📥 Requests: <b>{len(data['req_users'])}</b>\n\n"
+        f"📥 Requests: <b>{len(data['req_users'])}</b>\n"
+        f"🧠 Emojis: <b>{len(data.get('premium_emoji_map', {}))}</b>\n\n"
         f"<i>Button dabao, section khul jaayega</i>"
     )
     kb = main_panel_kb()
     if edit_msg_id:
         try:
-            bot.edit_message_text(txt, chat_id, edit_msg_id,
-                                  parse_mode="HTML", reply_markup=kb)
+            bot.edit_message_text(txt, chat_id, edit_msg_id, parse_mode="HTML", reply_markup=kb)
             return
         except Exception:
             pass
@@ -269,8 +250,7 @@ def cmd_start(m: types.Message):
         states.pop(m.from_user.id, None)
         show_main_panel(m.chat.id, name=m.from_user.first_name or "Admin")
     else:
-        send_premium(m.chat.id,
-                     "hello! aap yahan message kar sakte ho, admin tak pahunchega. 🙂")
+        send_premium(m.chat.id, "hello! aap yahan message kar sakte ho, admin tak pahunchega. 🙂")
 
 # ═════════════════════════════════════════════
 # CALLBACKS
@@ -288,116 +268,72 @@ def on_callback(c: types.CallbackQuery):
 
     if cb == "cancel_chat":
         states.pop(uid, None)
-        try:
-            bot.edit_message_text("❌ chat closed.", chat_id, msg_id)
-        except Exception:
-            pass
+        try: bot.edit_message_text("❌ chat closed.", chat_id, msg_id)
+        except: pass
         show_main_panel(chat_id, name=c.from_user.first_name or "Admin")
         return
 
     if cb == "menu_main":
         states.pop(uid, None)
-        show_main_panel(chat_id, edit_msg_id=msg_id,
-                        name=c.from_user.first_name or "Admin")
+        show_main_panel(chat_id, edit_msg_id=msg_id, name=c.from_user.first_name or "Admin")
         return
 
     if cb == "menu_broadcast":
         states[uid] = {"mode": "broadcast"}
-        txt = (
-            "📢 <b>BROADCAST</b>\n\n"
-            "Jis message ko sab users ko bhejna hai, wahi message yahan bhej de "
-            "(text, photo, video, document, sticker — kuch bhi).\n\n"
-            f"👥 target: <b>{len(data['users'])}</b> users"
-        )
-        try:
-            bot.edit_message_text(txt, chat_id, msg_id,
-                                  parse_mode="HTML", reply_markup=back_kb())
-        except Exception:
-            bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=back_kb())
+        txt = f"📢 <b>BROADCAST</b>\n\nJis message ko sab users ko bhejna hai, wahi message yahan bhej de.\n\n👥 target: <b>{len(data['users'])}</b> users"
+        try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=back_kb())
+        except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=back_kb())
         return
 
     if cb == "menu_personal":
         states[uid] = {"mode": "personal_waitid"}
-        txt = (
-            "💬 <b>PERSONAL DM</b>\n\n"
-            "Jis user ko DM karna hai, uska <b>user_id</b> bhej de.\n\n"
-            "💡 user id milegi jab user bot ko message karega — "
-            "notification me id dikhegi."
-        )
-        try:
-            bot.edit_message_text(txt, chat_id, msg_id,
-                                  parse_mode="HTML", reply_markup=back_kb())
-        except Exception:
-            bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=back_kb())
+        txt = "💬 <b>PERSONAL DM</b>\n\nJis user ko DM karna hai, uska <b>user_id</b> bhej de."
+        try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=back_kb())
+        except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=back_kb())
         return
 
     if cb.startswith("replyto_"):
         target = int(cb.split("_", 1)[1])
         states[uid] = {"mode": "personal_msg", "target": target}
-        txt = (
-            f"↩️ <b>REPLY MODE ON</b>\n\n"
-            f"user: <code>{target}</code>\n\n"
-            f"Ab jo bhi message bhejega — <b>sirf isi user</b> ko jaayega.\n"
-            f"Jab tak ❌ Cancel nahi dabayega, mode on rahega.\n"
-            f"Jitne messages chahiye bhej."
-        )
-        try:
-            bot.edit_message_text(txt, chat_id, msg_id,
-                                  parse_mode="HTML", reply_markup=cancel_kb())
-        except Exception:
-            bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=cancel_kb())
+        txt = f"↩️ <b>REPLY MODE ON</b>\n\nuser: <code>{target}</code>\n\nAb jo bhi message bhejega — <b>sirf isi user</b> ko jaayega.\nCancel dabane tak on rahega."
+        try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=cancel_kb())
+        except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=cancel_kb())
         return
 
     if cb == "menu_joinmsg":
-        txt = (
-            "⚙️ <b>JOIN MESSAGE</b>\n\n"
-            "ye message un users ko jaata hai jo join request bhejte hain "
-            "(request accept nahi hoti, bas ye DM jaata hai).\n\n"
-            f"<b>current:</b>\n<blockquote>{data['join_message']}</blockquote>"
-        )
+        txt = f"⚙️ <b>JOIN MESSAGE</b>\n\n<b>current:</b>\n<blockquote>{data['join_message']}</blockquote>"
         kb = types.InlineKeyboardMarkup(row_width=1)
         kb.add(types.InlineKeyboardButton("✏️ Change Message", callback_data="joinmsg_edit"))
         kb.add(types.InlineKeyboardButton("⬅️ Back", callback_data="menu_main"))
-        try:
-            bot.edit_message_text(txt, chat_id, msg_id,
-                                  parse_mode="HTML", reply_markup=kb)
-        except Exception:
-            bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=kb)
+        try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+        except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=kb)
         return
 
     if cb == "joinmsg_edit":
         states[uid] = {"mode": "joinmsg_set"}
-        txt = (
-            "✏️ naya join message bhej de.\n\n"
-            "<i>yehi message join request bhejne wale ko DM jaayega</i>"
-        )
-        try:
-            bot.edit_message_text(txt, chat_id, msg_id,
-                                  parse_mode="HTML", reply_markup=cancel_kb())
-        except Exception:
-            bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=cancel_kb())
+        txt = "✏️ naya join message bhej de.\n\n<i>yehi message join request bhejne wale ko DM jaayega</i>"
+        try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=cancel_kb())
+        except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=cancel_kb())
         return
 
     if cb == "menu_stats":
-        txt = (
-            "📊 <b>STATS</b>\n\n"
-            f"👥 total users: <b>{len(data['users'])}</b>\n"
-            f"📥 join requests: <b>{len(data['req_users'])}</b>\n"
-            f"⚙️ join message: <b>{'set' if data['join_message'] else 'empty'}</b>"
-        )
-        try:
-            bot.edit_message_text(txt, chat_id, msg_id,
-                                  parse_mode="HTML", reply_markup=back_kb())
-        except Exception:
-            bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=back_kb())
+        txt = f"📊 <b>STATS</b>\n\n👥 total users: <b>{len(data['users'])}</b>\n📥 join requests: <b>{len(data['req_users'])}</b>\n🧠 premium emojis: <b>{len(data.get('premium_emoji_map', {}))}</b>"
+        try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=back_kb())
+        except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=back_kb())
+        return
+        
+    if cb == "menu_learn":
+        states[uid] = {"mode": "learn_emoji"}
+        txt = "🧠 <b>LEARN EMOJI</b>\n\nAb jitne chahe premium emojis bhej de (ek sath bhi bhej sakta hai).\nBot unka ID nikal kar save kar lega.\n\nJab ho jaaye to ❌ Cancel dabao."
+        try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=cancel_kb())
+        except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=cancel_kb())
         return
 
 # ═════════════════════════════════════════════
 # ADMIN STATE HANDLER
 # ═════════════════════════════════════════════
 @bot.message_handler(
-    content_types=["text", "photo", "video", "document", "voice", "audio",
-                   "sticker", "animation"],
+    content_types=["text", "photo", "video", "document", "voice", "audio", "sticker", "animation"],
     func=lambda m: is_admin(m.from_user.id) and m.from_user.id in states
 )
 def admin_state_handler(m: types.Message):
@@ -422,11 +358,7 @@ def admin_state_handler(m: types.Message):
             return
         target = int(m.text.strip())
         states[uid] = {"mode": "personal_msg", "target": target}
-        send_premium(m.chat.id,
-                     f"↩️ <b>REPLY MODE ON</b>\n\n"
-                     f"user: <code>{target}</code>\n\n"
-                     f"ab jo bhi message bhejega — sirf isi user ko jaayega.\n"
-                     f"cancel dabane tak on rahega.")
+        send_premium(m.chat.id, f"↩️ <b>REPLY MODE ON</b>\n\nuser: <code>{target}</code>\n\nab jo bhi message bhejega — sirf isi user ko jaayega.")
         return
 
     if mode == "personal_msg":
@@ -443,16 +375,45 @@ def admin_state_handler(m: types.Message):
         send_premium(m.chat.id, f"📢 broadcasting to {len(users)} users...")
         sent = failed = 0
         for u in users:
-            if deliver_message(u, m):
-                sent += 1
-            else:
-                failed += 1
+            if deliver_message(u, m): sent += 1
+            else: failed += 1
         report = f"✅ sent: {sent}"
-        if failed:
-            report += f"\n❌ failed: {failed}"
+        if failed: report += f"\n❌ failed: {failed}"
         send_premium(m.chat.id, report)
         show_main_panel(m.chat.id, name=m.from_user.first_name or "Admin")
         return
+        
+    if mode == "learn_emoji":
+        # premium emoji entities nikalna
+        if not m.entities:
+            bot.send_message(m.chat.id, "❌ koi premium emoji nahi mila. premium emoji bhejo.")
+            return
+            
+        learned_count = 0
+        for ent in m.entities:
+            if ent.type == "custom_emoji":
+                # text me se emoji character nikaalo
+                utf16_text = m.text.encode('utf-16-le')
+                start = ent.offset * 2
+                length = ent.length * 2
+                emoji_char = utf16_text[start:start+length].decode('utf-16-le')
+                
+                # map me save karo
+                if "premium_emoji_map" not in data:
+                    data["premium_emoji_map"] = {}
+                
+                if emoji_char in data["premium_emoji_map"]:
+                    if ent.custom_emoji_id not in data["premium_emoji_map"][emoji_char]:
+                        data["premium_emoji_map"][emoji_char].append(ent.custom_emoji_id)
+                else:
+                    data["premium_emoji_map"][emoji_char] = [ent.custom_emoji_id]
+                learned_count += 1
+                
+        if learned_count > 0:
+            save_data()
+            send_premium(m.chat.id, f"✅ {learned_count} emoji learn ho gaye!\nTotal emojis: {len(data.get('premium_emoji_map', {}))}")
+        else:
+            bot.send_message(m.chat.id, "❌ koi custom_emoji nahi mila. Sirf premium emoji bhejo.")
 
 # ═════════════════════════════════════════════
 # JOIN REQUEST — accept nahi, sirf DM
@@ -464,42 +425,28 @@ def on_join_request(req: types.ChatJoinRequest):
     msg = data["join_message"] or "hello!"
     if send_premium(uid, msg):
         logger.info(f"join DM ok -> {uid}")
-    else:
-        logger.warning(f"join DM fail -> {uid}")
 
 # ═════════════════════════════════════════════
 # USER MESSAGE -> pehli baar reply btn, phir silent forward
 # ═════════════════════════════════════════════
 @bot.message_handler(
-    content_types=["text", "photo", "video", "document", "voice", "audio",
-                   "sticker", "animation"],
+    content_types=["text", "photo", "video", "document", "voice", "audio", "sticker", "animation"],
     func=lambda m: not is_admin(m.from_user.id)
 )
 def user_to_admin(m: types.Message):
     add_user(m.from_user.id)
     u = m.from_user
-
     for aid in ADMIN_IDS:
         try:
             admin_state = states.get(aid, {})
             if admin_state.get("mode") == "personal_msg" and admin_state.get("target") != u.id:
                 bot.forward_message(aid, m.chat.id, m.message_id)
                 continue
-
             if (aid, u.id) in notified_users:
                 bot.forward_message(aid, m.chat.id, m.message_id)
                 continue
-
-            header = (
-                f"📨 <b>NEW MESSAGE</b>\n"
-                f"👤 {u.first_name or ''}"
-                f"{(' @' + u.username) if u.username else ''}\n"
-                f"🆔 <code>{u.id}</code>\n"
-                f"🔗 <a href=\"tg://user?id={u.id}\">profile</a>"
-            )
-            bot.send_message(aid, header, parse_mode="HTML",
-                             disable_web_page_preview=True,
-                             reply_markup=reply_user_kb(u.id))
+            header = f"📨 <b>NEW MESSAGE</b>\n👤 {u.first_name or ''}{(' @' + u.username) if u.username else ''}\n🆔 <code>{u.id}</code>\n🔗 <a href=\"tg://user?id={u.id}\">profile</a>"
+            bot.send_message(aid, header, parse_mode="HTML", disable_web_page_preview=True, reply_markup=reply_user_kb(u.id))
             bot.forward_message(aid, m.chat.id, m.message_id)
             notified_users.add((aid, u.id))
         except Exception as e:
@@ -527,5 +474,4 @@ if __name__ == "__main__":
         logger.info(f"@{me.username} ready")
     except Exception as e:
         logger.error(f"get_me: {e}")
-    logger.info(f"users={len(data['users'])} req={len(data['req_users'])}")
     bot.infinity_polling(timeout=20, long_polling_timeout=10)
