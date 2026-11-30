@@ -1,495 +1,403 @@
 import os
 import json
-import asyncio
+import logging
 import threading
-import time
 from flask import Flask
 import telebot
 from telebot import types
-from telethon import TelegramClient, events
-from telethon.sessions import StringSession
-from telethon.errors import FloodWaitError, SessionPasswordNeededError
 
-# ==================== CONFIG ====================
-TITLE = os.getenv("TITLE", "Yaarwin")
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9203167259:AAEpEgaUJP3f39mpAAUM3oOMHGeS2obBgqA").strip()
-API_ID = int(os.getenv("API_ID", "35055508"))
-API_HASH = os.getenv("API_HASH", "e5b9b02c6a3e789158d243fd2a0e24b4").strip()
-PORT = int(os.getenv("PORT", "10000"))
+# ═════════════════════════════════════════════
+# CONFIG
+# ═════════════════════════════════════════════
+BOT_TOKEN = "9203167259:AAEpEgaUJP3f39mpAAUM3oOMHGeS2obBgqA"
+ADMIN_IDS = [8498419947, 6862525056]
 
-# 🔐 सिर्फ तुम admin हो — हार्डकोडेड
-ADMIN_USER_IDS = {8498419947}
+DATA_FILE = os.path.join(os.getcwd(), "data.json")
 
-STATE_FILE = "state.json"
+logging.basicConfig(
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
 
-STATE = {
-    "string_session": os.getenv("TG_STRING_SESSION", "").strip(),
-    "welcome_message": os.getenv(
-        "WELCOME_MESSAGE",
-        f"Thanks for joining {{first_name}}! Welcome to {TITLE} 🎉"
-    ),
-    "offline_message": os.getenv(
-        "OFFLINE_MESSAGE",
-        "Owner अभी offline है, कृपया बाद में संपर्क करें। 🙏"
-    ),
-    "join_message": os.getenv(
-        "JOIN_MESSAGE",
-        "नमस्ते {first_name}! आपने {channel} में जॉइन रिक्वेस्ट भेजी थी, "
-        "इसलिए यह संदेश भेजा गया है। अगर आप ऐसे संदेश नहीं चाहते, तो कृपया इस चैट को ब्लॉक करें। 🙏"
-    ),
-    "offline_reply_enabled": False,
-    "join_dm_enabled": False,
-    "dm_delay": float(os.getenv("DM_DELAY_SECONDS", "4")),
+bot = telebot.TeleBot(BOT_TOKEN, threaded=True)
+
+DEFAULT_DATA = {
+    "users": [],
+    "req_users": [],
+    "join_message": "hello! aapne join request bheji hai, admin jald approve karega.",
 }
 
-# ==================== GLOBALS ====================
-bot = telebot.TeleBot(BOT_TOKEN)
+# ═════════════════════════════════════════════
+# STORAGE
+# ═════════════════════════════════════════════
+def load_data() -> dict:
+    if os.path.exists(DATA_FILE):
+        try:
+            with open(DATA_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+                for k, v in DEFAULT_DATA.items():
+                    if k not in d:
+                        d[k] = v
+                return d
+        except Exception as e:
+            logger.error(f"load_data: {e}")
+    return {k: (v.copy() if isinstance(v, list) else v) for k, v in DEFAULT_DATA.items()}
+
+def save_data():
+    try:
+        with open(DATA_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+    except Exception as e:
+        logger.error(f"save_data: {e}")
+
+data = load_data()
+
+# { admin_uid: {"mode": "...", "target": int?} }
+states: dict[int, dict] = {}
+
+# ═════════════════════════════════════════════
+# HELPERS
+# ═════════════════════════════════════════════
+def is_admin(uid: int) -> bool:
+    return uid in ADMIN_IDS
+
+def safe_send(chat_id: int, text: str, **kw) -> bool:
+    try:
+        bot.send_message(chat_id, text, **kw)
+        return True
+    except Exception as e:
+        logger.warning(f"send {chat_id}: {e}")
+        return False
+
+def safe_copy(to_chat: int, from_chat: int, msg_id: int) -> bool:
+    try:
+        bot.copy_message(to_chat, from_chat, msg_id)
+        return True
+    except Exception as e:
+        logger.warning(f"copy {to_chat}: {e}")
+        return False
+
+def add_user(uid: int):
+    if uid not in data["users"]:
+        data["users"].append(uid)
+        save_data()
+
+def add_req_user(uid: int):
+    if uid not in data["req_users"]:
+        data["req_users"].append(uid)
+        save_data()
+
+# ═════════════════════════════════════════════
+# KEYBOARDS
+# ═════════════════════════════════════════════
+def main_panel_kb() -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("📢 Broadcast", callback_data="menu_broadcast"),
+        types.InlineKeyboardButton("💬 Personal DM", callback_data="menu_personal"),
+    )
+    kb.add(
+        types.InlineKeyboardButton("⚙️ Join Message", callback_data="menu_joinmsg"),
+        types.InlineKeyboardButton("📊 Stats", callback_data="menu_stats"),
+    )
+    return kb
+
+def back_kb() -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("⬅️ Back", callback_data="menu_main"))
+    return kb
+
+def cancel_kb() -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("❌ Cancel", callback_data="menu_main"))
+    return kb
+
+def reply_user_kb(uid: int) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("↩️ Reply", callback_data=f"replyto_{uid}"))
+    return kb
+
+# ═════════════════════════════════════════════
+# MAIN PANEL
+# ═════════════════════════════════════════════
+def show_main_panel(chat_id: int, edit_msg_id: int | None = None, name: str = "Admin"):
+    txt = (
+        f"╔════════════════════════╗\n"
+        f"║  🤖 <b>CONTROL PANEL</b>  ║\n"
+        f"╚════════════════════════╝\n\n"
+        f"👑 Admin: <b>{name}</b>\n"
+        f"👥 Users: <b>{len(data['users'])}</b>\n"
+        f"📥 Requests: <b>{len(data['req_users'])}</b>\n\n"
+        f"<i>Button dabao, section khul jaayega</i>"
+    )
+    kb = main_panel_kb()
+    if edit_msg_id:
+        try:
+            bot.edit_message_text(txt, chat_id, edit_msg_id,
+                                  parse_mode="HTML", reply_markup=kb)
+            return
+        except Exception:
+            pass
+    bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=kb)
+
+# ═════════════════════════════════════════════
+# /start
+# ═════════════════════════════════════════════
+@bot.message_handler(commands=["start"])
+def cmd_start(m: types.Message):
+    add_user(m.from_user.id)
+    if is_admin(m.from_user.id):
+        states.pop(m.from_user.id, None)
+        show_main_panel(m.chat.id, name=m.from_user.first_name or "Admin")
+    else:
+        safe_send(m.chat.id,
+                  "hello! aap yahan message kar sakte ho, admin tak pahunchega. 🙂")
+
+# ═════════════════════════════════════════════
+# CALLBACKS
+# ═════════════════════════════════════════════
+@bot.callback_query_handler(func=lambda c: True)
+def on_callback(c: types.CallbackQuery):
+    uid = c.from_user.id
+    if not is_admin(uid):
+        bot.answer_callback_query(c.id, "❌ sirf admin", show_alert=True)
+        return
+    cb = c.data
+    chat_id = c.message.chat.id
+    msg_id = c.message.message_id
+    bot.answer_callback_query(c.id)
+
+    if cb == "menu_main":
+        states.pop(uid, None)
+        show_main_panel(chat_id, edit_msg_id=msg_id,
+                        name=c.from_user.first_name or "Admin")
+        return
+
+    if cb == "menu_broadcast":
+        states[uid] = {"mode": "broadcast"}
+        txt = (
+            "📢 <b>BROADCAST</b>\n\n"
+            "Jis message ko sab users ko bhejna hai, wahi message yahan bhej de "
+            "(text, photo, video, document, sticker — kuch bhi).\n\n"
+            f"👥 target: <b>{len(data['users'])}</b> users"
+        )
+        try:
+            bot.edit_message_text(txt, chat_id, msg_id,
+                                  parse_mode="HTML", reply_markup=back_kb())
+        except Exception:
+            bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=back_kb())
+        return
+
+    if cb == "menu_personal":
+        states[uid] = {"mode": "personal_waitid"}
+        txt = (
+            "💬 <b>PERSONAL DM</b>\n\n"
+            "Jis user ko DM karna hai, uska <b>user_id</b> bhej de.\n\n"
+            "💡 user id milegi jab user bot ko message karega — "
+            "notification me id dikhegi."
+        )
+        try:
+            bot.edit_message_text(txt, chat_id, msg_id,
+                                  parse_mode="HTML", reply_markup=back_kb())
+        except Exception:
+            bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=back_kb())
+        return
+
+    if cb.startswith("replyto_"):
+        target = int(cb.split("_", 1)[1])
+        states[uid] = {"mode": "personal_msg", "target": target}
+        txt = (
+            f"↩️ <b>REPLY</b>\n\n"
+            f"user: <code>{target}</code>\n\n"
+            f"Jo message bhejna hai, ab bhej de — sirf isi user ko jaayega."
+        )
+        try:
+            bot.edit_message_text(txt, chat_id, msg_id,
+                                  parse_mode="HTML", reply_markup=cancel_kb())
+        except Exception:
+            bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=cancel_kb())
+        return
+
+    if cb == "menu_joinmsg":
+        txt = (
+            "⚙️ <b>JOIN MESSAGE</b>\n\n"
+            "ye message un users ko jaata hai jo join request bhejte hain "
+            "(request accept nahi hoti, bas ye DM jaata hai).\n\n"
+            f"<b>current:</b>\n<blockquote>{data['join_message']}</blockquote>"
+        )
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        kb.add(types.InlineKeyboardButton("✏️ Change Message", callback_data="joinmsg_edit"))
+        kb.add(types.InlineKeyboardButton("⬅️ Back", callback_data="menu_main"))
+        try:
+            bot.edit_message_text(txt, chat_id, msg_id,
+                                  parse_mode="HTML", reply_markup=kb)
+        except Exception:
+            bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if cb == "joinmsg_edit":
+        states[uid] = {"mode": "joinmsg_set"}
+        txt = (
+            "✏️ naya join message bhej de.\n\n"
+            "<i>yehi message join request bhejne wale ko DM jaayega</i>"
+        )
+        try:
+            bot.edit_message_text(txt, chat_id, msg_id,
+                                  parse_mode="HTML", reply_markup=cancel_kb())
+        except Exception:
+            bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=cancel_kb())
+        return
+
+    if cb == "menu_stats":
+        txt = (
+            "📊 <b>STATS</b>\n\n"
+            f"👥 total users: <b>{len(data['users'])}</b>\n"
+            f"📥 join requests: <b>{len(data['req_users'])}</b>\n"
+            f"⚙️ join message: <b>{'set' if data['join_message'] else 'empty'}</b>"
+        )
+        try:
+            bot.edit_message_text(txt, chat_id, msg_id,
+                                  parse_mode="HTML", reply_markup=back_kb())
+        except Exception:
+            bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=back_kb())
+        return
+
+# ═════════════════════════════════════════════
+# ADMIN STATE HANDLER
+# ═════════════════════════════════════════════
+@bot.message_handler(
+    content_types=["text", "photo", "video", "document", "voice", "audio",
+                   "sticker", "animation"],
+    func=lambda m: is_admin(m.from_user.id) and m.from_user.id in states
+)
+def admin_state_handler(m: types.Message):
+    uid = m.from_user.id
+    st = states.get(uid, {})
+    mode = st.get("mode")
+
+    if mode == "joinmsg_set":
+        if not m.text:
+            safe_send(m.chat.id, "❌ sirf text bhejo", reply_markup=cancel_kb())
+            return
+        data["join_message"] = m.text.strip()
+        save_data()
+        states.pop(uid, None)
+        safe_send(m.chat.id, "✅ join message set ho gaya")
+        show_main_panel(m.chat.id, name=m.from_user.first_name or "Admin")
+        return
+
+    if mode == "personal_waitid":
+        if not m.text or not m.text.strip().isdigit():
+            safe_send(m.chat.id, "❌ user_id number hona chahiye",
+                      reply_markup=cancel_kb())
+            return
+        target = int(m.text.strip())
+        states[uid] = {"mode": "personal_msg", "target": target}
+        safe_send(m.chat.id,
+                  f"✅ user <code>{target}</code>\n\n"
+                  f"ab jo message bhejna hai bhej de — sirf isi user ko jaayega.",
+                  parse_mode="HTML", reply_markup=cancel_kb())
+        return
+
+    if mode == "personal_msg":
+        target = st.get("target")
+        if not target:
+            states.pop(uid, None)
+            safe_send(m.chat.id, "❌ target nahi mila")
+            return
+        ok = safe_copy(target, m.chat.id, m.message_id)
+        states.pop(uid, None)
+        if ok:
+            safe_send(m.chat.id, f"✅ message sent -> <code>{target}</code>",
+                      parse_mode="HTML")
+        else:
+            safe_send(m.chat.id,
+                      f"❌ <code>{target}</code> ko send nahi hua "
+                      f"(blocked / bot start nahi kiya)", parse_mode="HTML")
+        show_main_panel(m.chat.id, name=m.from_user.first_name or "Admin")
+        return
+
+    if mode == "broadcast":
+        states.pop(uid, None)
+        users = list(data["users"])
+        safe_send(m.chat.id, f"📢 broadcasting to {len(users)} users...")
+        sent = failed = 0
+        for u in users:
+            if safe_copy(u, m.chat.id, m.message_id):
+                sent += 1
+            else:
+                failed += 1
+        report = f"✅ sent: {sent}"
+        if failed:
+            report += f"\n❌ failed: {failed}"
+        safe_send(m.chat.id, report)
+        show_main_panel(m.chat.id, name=m.from_user.first_name or "Admin")
+        return
+
+# ═════════════════════════════════════════════
+# JOIN REQUEST — accept nahi, sirf DM
+# ═════════════════════════════════════════════
+@bot.chat_join_request_handler()
+def on_join_request(req: types.ChatJoinRequest):
+    uid = req.from_user.id
+    add_req_user(uid)
+    # accept NAHI karte
+    msg = data["join_message"] or "hello!"
+    if safe_send(uid, msg):
+        logger.info(f"join DM ok -> {uid}")
+    else:
+        logger.warning(f"join DM fail -> {uid}")
+
+# ═════════════════════════════════════════════
+# USER MESSAGE -> sirf admin ko, reply button ke saath
+# ═════════════════════════════════════════════
+@bot.message_handler(
+    content_types=["text", "photo", "video", "document", "voice", "audio",
+                   "sticker", "animation"],
+    func=lambda m: not is_admin(m.from_user.id)
+)
+def user_to_admin(m: types.Message):
+    add_user(m.from_user.id)
+    u = m.from_user
+    header = (
+        f"📨 <b>NEW MESSAGE</b>\n"
+        f"👤 {u.first_name or ''}"
+        f"{(' @' + u.username) if u.username else ''}\n"
+        f"🆔 <code>{u.id}</code>\n"
+        f"🔗 <a href=\"tg://user?id={u.id}\">profile</a>"
+    )
+    for aid in ADMIN_IDS:
+        try:
+            bot.send_message(aid, header, parse_mode="HTML",
+                             disable_web_page_preview=True,
+                             reply_markup=reply_user_kb(u.id))
+            bot.forward_message(aid, m.chat.id, m.message_id)
+        except Exception as e:
+            logger.warning(f"admin fwd {aid}: {e}")
+    safe_send(m.chat.id, "✅ message admin tak pahunch gaya")
+
+# ═════════════════════════════════════════════
+# RENDER keep-alive
+# ═════════════════════════════════════════════
 flask_app = Flask(__name__)
 
-user_client: TelegramClient | None = None
-telethon_loop: asyncio.AbstractEventLoop | None = None
-dm_lock: asyncio.Lock | None = None
-pending_logins: dict[int, dict] = {}
-offline_replied: dict[int, float] = {}
-OFFLINE_REPLY_COOLDOWN = 3600  # 1 घंटा
-
-
-# ==================== STATE HELPERS ====================
-def save_state():
-    try:
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(STATE, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"[STATE SAVE ERROR] {e}")
-
-
-def load_state():
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                STATE.update({k: v for k, v in data.items() if v is not None})
-        except Exception as e:
-            print(f"[STATE LOAD ERROR] {e}")
-
-
-def is_admin(user_id: int) -> bool:
-    """सिर्फ हार्डकोडेड admin ID ही admin है।"""
-    return user_id in ADMIN_USER_IDS
-
-
-# ==================== TELETHON ASYNC HELPERS ====================
-async def _is_logged_in() -> bool:
-    return bool(user_client and await user_client.is_user_authorized())
-
-
-async def _set_active_user_client(string_session: str) -> tuple[bool, str]:
-    global user_client
-    string_session = (string_session or "").strip()
-    if not string_session:
-        return False, "Session खाली है।"
-
-    new_client = TelegramClient(StringSession(string_session), API_ID, API_HASH)
-    await new_client.connect()
-    if not await new_client.is_user_authorized():
-        await new_client.disconnect()
-        return False, "Session authorized नहीं है।"
-
-    if user_client:
-        try:
-            await user_client.disconnect()
-        except Exception:
-            pass
-
-    user_client = new_client
-    STATE["string_session"] = string_session
-    save_state()
-
-    user_client.add_event_handler(_offline_reply_handler, events.NewMessage(incoming=True))
-
-    me = await user_client.get_me()
-    return True, f"✅ Logged in as: {me.first_name} ({me.id})"
-
-
-async def _offline_reply_handler(event):
-    if not event.is_private or event.out:
-        return
-    if not STATE.get("offline_reply_enabled", False):
-        return
-
-    sender = await event.get_sender()
-    me = await user_client.get_me()
-    if not sender or sender.bot or sender.id == me.id:
-        return
-
-    now = asyncio.get_event_loop().time()
-    if now - offline_replied.get(sender.id, 0) < OFFLINE_REPLY_COOLDOWN:
-        return
-
-    await asyncio.sleep(float(STATE["dm_delay"]))
-    try:
-        await event.reply(STATE["offline_message"])
-        offline_replied[sender.id] = now
-        print(f"[OFFLINE REPLY] {sender.id}")
-    except FloodWaitError as e:
-        print(f"[OFFLINE FLOODWAIT] {e.seconds}s")
-        await asyncio.sleep(e.seconds + 1)
-    except Exception as e:
-        print(f"[OFFLINE REPLY FAILED] {e}")
-
-
-async def _send_dm(target_user_id: int, text: str):
-    global dm_lock
-    if not user_client:
-        print("[DM FAILED] user_client not logged in")
-        return
-    async with dm_lock:
-        try:
-            if not user_client.is_connected():
-                await user_client.connect()
-            await user_client.send_message(target_user_id, text)
-            print(f"[DM SENT] -> {target_user_id}")
-            await asyncio.sleep(float(STATE["dm_delay"]))
-        except FloodWaitError as e:
-            print(f"[DM FLOODWAIT] {e.seconds}s")
-            await asyncio.sleep(e.seconds + 1)
-        except Exception as e:
-            print(f"[DM FAILED] {target_user_id}: {e}")
-
-
-# ==================== BRIDGE: sync -> async ====================
-def run_async(coro):
-    if telethon_loop is None:
-        raise RuntimeError("Telethon loop not started")
-    future = asyncio.run_coroutine_threadsafe(coro, telethon_loop)
-    return future.result(timeout=120)
-
-
-# ==================== TELETHON THREAD ====================
-def start_telethon_loop():
-    global telethon_loop, dm_lock
-    telethon_loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(telethon_loop)
-    dm_lock = asyncio.Lock()
-
-    if STATE.get("string_session"):
-        try:
-            ok, info = run_async(_set_active_user_client(STATE["string_session"]))
-            print(f"[STARTUP SESSION] {info}")
-        except Exception as e:
-            print(f"[STARTUP SESSION ERROR] {e}")
-
-    telethon_loop.run_forever()
-
-
-# ==================== FLASK ====================
 @flask_app.route("/")
-@flask_app.route("/health")
-def health():
-    return f"{TITLE} is running!"
+def home():
+    return "ok"
 
+def run_web():
+    port = int(os.environ.get("PORT", 8000))
+    flask_app.run("0.0.0.0", port=port)
 
-# ==================== ADMIN GUARD ====================
-def admin_only(func):
-    def wrapper(message: types.Message, *args, **kwargs):
-        if not is_admin(message.from_user.id):
-            bot.reply_to(message, "⛔ यह command सिर्फ owner के लिए है।")
-            return
-        return func(message, *args, **kwargs)
-    wrapper.__name__ = func.__name__
-    return wrapper
-
-
-# ==================== BOT COMMANDS ====================
-@bot.message_handler(commands=["start"])
-def cmd_start(message: types.Message):
-    if not is_admin(message.from_user.id):
-        bot.reply_to(message, f"👋 {TITLE} में आपका स्वागत है!")
-        return
-    bot.reply_to(
-        message,
-        f"👑 *{TITLE} — Owner Panel*\n\n"
-        f"/login — लॉगिन शुरू करें\n"
-        f"/setsession <string> — StringSession सेट करें\n"
-        f"/setmsg <text> — Welcome मैसेज\n"
-        f"/setofflinemsg <text> — Offline मैसेज\n"
-        f"/setjoinmsg <text> — Join request मैसेज\n"
-        f"/offlinereply — Offline auto-reply चालू/बंद\n"
-        f"/joindm — Join request पर DM चालू/बंद\n"
-        f"/status — स्टेटस\n"
-        f"/cancel — लॉगिन रद्द करें",
-        parse_mode="Markdown",
-    )
-
-
-@bot.message_handler(commands=["status"])
-@admin_only
-def cmd_status(message: types.Message):
-    logged_in = False
-    who = "Not logged in"
-    try:
-        if user_client and run_async(_is_logged_in()):
-            me = run_async(user_client.get_me())
-            logged_in = True
-            who = f"{me.first_name} ({me.id})"
-    except Exception as e:
-        print(f"[STATUS ERROR] {e}")
-
-    bot.reply_to(
-        message,
-        f"📊 *{TITLE} Status*\n"
-        f"• User Login: `{'Active' if logged_in else 'Inactive'}` ({who})\n"
-        f"• Delay: `{STATE['dm_delay']}s`\n"
-        f"• Offline Reply: `{'ON' if STATE.get('offline_reply_enabled') else 'OFF'}`\n"
-        f"• Join DM: `{'ON' if STATE.get('join_dm_enabled') else 'OFF'}`\n"
-        f"• Welcome Msg:\n{STATE['welcome_message']}\n"
-        f"• Offline Msg:\n{STATE['offline_message']}\n"
-        f"• Join Msg:\n{STATE['join_message']}",
-        parse_mode="Markdown",
-    )
-
-
-def get_command_args(message: types.Message) -> str:
-    parts = message.text.split(maxsplit=1)
-    return parts[1].strip() if len(parts) > 1 else ""
-
-
-@bot.message_handler(commands=["setsession"])
-@admin_only
-def cmd_setsession(message: types.Message):
-    raw = get_command_args(message)
-    if not raw:
-        bot.reply_to(message, "इस्तेमाल: `/setsession <your_string_session>`", parse_mode="Markdown")
-        return
-    try:
-        ok, info = run_async(_set_active_user_client(raw))
-        bot.reply_to(message, info)
-    except Exception as e:
-        bot.reply_to(message, f"❌ Session Error: `{e}`", parse_mode="Markdown")
-
-
-@bot.message_handler(commands=["setmsg"])
-@admin_only
-def cmd_setmsg(message: types.Message):
-    new_msg = get_command_args(message)
-    if not new_msg:
-        bot.reply_to(message, "इस्तेमाल: `/setmsg Thanks for joining {first_name}!`", parse_mode="Markdown")
-        return
-    STATE["welcome_message"] = new_msg
-    save_state()
-    bot.reply_to(message, f"✅ Welcome मैसेज सेट:\n\n{new_msg}")
-
-
-@bot.message_handler(commands=["setofflinemsg"])
-@admin_only
-def cmd_setofflinemsg(message: types.Message):
-    new_msg = get_command_args(message)
-    if not new_msg:
-        bot.reply_to(message, "इस्तेमाल: `/setofflinemsg Owner अभी offline है`", parse_mode="Markdown")
-        return
-    STATE["offline_message"] = new_msg
-    save_state()
-    bot.reply_to(message, f"✅ Offline मैसेज सेट:\n\n{new_msg}")
-
-
-@bot.message_handler(commands=["setjoinmsg"])
-@admin_only
-def cmd_setjoinmsg(message: types.Message):
-    new_msg = get_command_args(message)
-    if not new_msg:
-        bot.reply_to(message, "इस्तेमाल: `/setjoinmsg नमस्ते {first_name}!`", parse_mode="Markdown")
-        return
-    STATE["join_message"] = new_msg
-    save_state()
-    bot.reply_to(message, f"✅ Join मैसेज सेट:\n\n{new_msg}")
-
-
-@bot.message_handler(commands=["offlinereply"])
-@admin_only
-def cmd_offlinereply(message: types.Message):
-    try:
-        if not run_async(_is_logged_in()):
-            bot.reply_to(message, "⚠️ पहले अपना खाता लॉगिन करें (`/login` या `/setsession`).")
-            return
-    except Exception as e:
-        bot.reply_to(message, f"❌ Error: {e}")
-        return
-    STATE["offline_reply_enabled"] = not STATE.get("offline_reply_enabled", False)
-    save_state()
-    status = "चालू ✅" if STATE["offline_reply_enabled"] else "बंद ❌"
-    bot.reply_to(message, f"Offline Auto-Reply: {status}")
-
-
-@bot.message_handler(commands=["joindm"])
-@admin_only
-def cmd_joindm(message: types.Message):
-    try:
-        if not run_async(_is_logged_in()):
-            bot.reply_to(message, "⚠️ पहले अपना खाता लॉगिन करें (`/login` या `/setsession`).")
-            return
-    except Exception as e:
-        bot.reply_to(message, f"❌ Error: {e}")
-        return
-    STATE["join_dm_enabled"] = not STATE.get("join_dm_enabled", False)
-    save_state()
-    status = "चालू ✅" if STATE["join_dm_enabled"] else "बंद ❌"
-    bot.reply_to(
-        message,
-        f"Join Request पर DM: {status}\n\n"
-        f"⚠️ यह सुविधा आपके खाते को स्पैम रिपोर्ट से प्रतिबंधित कर सकती है। समझदारी से उपयोग करें।",
-    )
-
-
-@bot.message_handler(commands=["cancel"])
-@admin_only
-def cmd_cancel(message: types.Message):
-    pending = pending_logins.pop(message.from_user.id, None)
-    if pending:
-        bot.reply_to(message, "✅ प्रक्रिया रद्द कर दी गई।")
-    else:
-        bot.reply_to(message, "कोई प्रक्रिया चल नहीं रही।")
-
-
-@bot.message_handler(commands=["login"])
-@admin_only
-def cmd_login(message: types.Message):
-    old = pending_logins.get(message.from_user.id)
-    if old and old.get("client"):
-        try:
-            run_async(old["client"].disconnect())
-        except Exception:
-            pass
-
-    client = TelegramClient(StringSession(), API_ID, API_HASH)
-    run_async(client.connect())
-    pending_logins[message.from_user.id] = {"step": "phone", "client": client}
-    bot.reply_to(
-        message,
-        "📱 अपना Phone Number (country code के साथ, जैसे `+919876543210`) भेजें:",
-        parse_mode="Markdown",
-    )
-
-
-# ==================== LOGIN TEXT FLOW ====================
-@bot.message_handler(
-    func=lambda m: m.from_user.id in pending_logins and is_admin(m.from_user.id),
-    content_types=["text"],
-)
-def handle_login_text(message: types.Message):
-    flow = pending_logins.get(message.from_user.id)
-    if not flow:
-        return
-    step = flow["step"]
-    client: TelegramClient = flow["client"]
-    text = message.text.strip()
-
-    try:
-        if step == "phone":
-            phone = text.replace(" ", "")
-            sent = run_async(client.send_code_request(phone))
-            flow["phone"] = phone
-            flow["phone_code_hash"] = sent.phone_code_hash
-            flow["step"] = "otp"
-            delivery = type(sent.type).__name__
-            bot.reply_to(
-                message,
-                f"🔐 Code request processed.\n"
-                f"• Delivery: `{delivery}`\n"
-                f"अपना OTP भेजें (जैसे `1 2 3 4 5`, ताकि Telegram इसे साझा कोड न समझे):",
-                parse_mode="Markdown",
-            )
-
-        elif step == "otp":
-            otp = text.replace(" ", "").replace("-", "")
-            try:
-                run_async(client.sign_in(
-                    phone=flow["phone"],
-                    code=otp,
-                    phone_code_hash=flow.get("phone_code_hash"),
-                ))
-            except SessionPasswordNeededError:
-                flow["step"] = "2fa"
-                bot.reply_to(message, "🔑 2FA Password भेजें:")
-                return
-
-            saved = client.session.save()
-            pending_logins.pop(message.from_user.id, None)
-            run_async(client.disconnect())
-            ok, info = run_async(_set_active_user_client(saved))
-            bot.reply_to(message, f"{info}\n\nSession:\n`{saved}`", parse_mode="Markdown")
-
-        elif step == "2fa":
-            run_async(client.sign_in(password=text))
-            saved = client.session.save()
-            pending_logins.pop(message.from_user.id, None)
-            run_async(client.disconnect())
-            ok, info = run_async(_set_active_user_client(saved))
-            bot.reply_to(message, f"{info}\n\nSession:\n`{saved}`", parse_mode="Markdown")
-
-    except Exception as e:
-        pending_logins.pop(message.from_user.id, None)
-        try:
-            run_async(client.disconnect())
-        except Exception:
-            pass
-        print(f"[LOGIN ERROR] {type(e).__name__}: {e}")
-        bot.reply_to(message, f"❌ Login Error (`{type(e).__name__}`): `{e}`", parse_mode="Markdown")
-
-
-# ==================== JOIN REQUEST HANDLER ====================
-@bot.chat_join_request_handler()
-def handle_join_request(message: types.ChatJoinRequest):
-    if not STATE.get("join_dm_enabled", False):
-        print(f"[JOIN] {message.from_user.id} request ignored (join_dm off)")
-        return
-    user = message.from_user
-    chat = message.chat
-    template = STATE["join_message"]
-    try:
-        msg = template.format(
-            name=user.full_name or "User",
-            first_name=user.first_name or "User",
-            channel=chat.title or "Channel",
-            title=TITLE,
-        )
-    except Exception:
-        msg = template
-
-    try:
-        run_async(_send_dm(user.id, msg))
-    except Exception as e:
-        print(f"[JOIN DM ERROR] {e}")
-
-
-# ==================== NON-ADMIN GUARD ====================
-@bot.message_handler(
-    func=lambda m: not is_admin(m.from_user.id),
-    content_types=["text"],
-)
-def reject_non_admin(message: types.Message):
-    if message.text and message.text.startswith("/"):
-        bot.reply_to(message, "⛔ यह बॉट सिर्फ owner के लिए है।")
-
-
-# ==================== STARTUP ====================
-def start_bot_polling():
-    bot.polling(non_stop=True, skip_pending=True, allowed_updates=["message", "chat_join_request"])
-
-
-def start_flask():
-    flask_app.run(host="0.0.0.0", port=PORT)
-
-
-def main():
-    load_state()
-
-    threading.Thread(target=start_telethon_loop, daemon=True).start()
-    time.sleep(2)
-
-    threading.Thread(target=start_bot_polling, daemon=True).start()
-
-    start_flask()
-
-
+# ═════════════════════════════════════════════
 if __name__ == "__main__":
-    main()
+    logger.info("starting...")
+    threading.Thread(target=run_web, daemon=True).start()
+    try:
+        me = bot.get_me()
+        logger.info(f"@{me.username} ready")
+    except Exception as e:
+        logger.error(f"get_me: {e}")
+    logger.info(f"users={len(data['users'])} req={len(data['req_users'])}")
+    bot.infinity_polling(timeout=20, long_polling_timeout=10)
