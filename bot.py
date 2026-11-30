@@ -11,8 +11,8 @@ from telebot.types import MessageEntity
 # ═════════════════════════════════════════════
 # CONFIG
 # ═════════════════════════════════════════════
-BOT_TOKEN = "8959838309:AAGPk1ohRDizLkHDkWI1cAGG_9BFgUxTUhE"
-ADMIN_IDS = [6862525056]
+BOT_TOKEN = "9203167259:AAEpEgaUJP3f39mpAAUM3oOMHGeS2obBgqA"
+ADMIN_IDS = [8498419947, 6862525056]
 
 DATA_FILE = os.path.join(os.getcwd(), "data.json")
 
@@ -105,59 +105,92 @@ def convert_premium_emojis(text: str):
     entities.sort(key=lambda x: x.offset)
     return text, entities
 
+# ═════════════════════════════════════════════
+# SEND HELPERS
+# ═════════════════════════════════════════════
 def send_premium(chat_id: int, text: str, reply_markup=None) -> bool:
     try:
         clean, ents = convert_premium_emojis(text)
         if ents:
-            bot.send_message(chat_id, clean, entities=ents,
-                             reply_markup=reply_markup, disable_web_page_preview=True)
+            bot.send_message(chat_id, clean, entities=ents, reply_markup=reply_markup, disable_web_page_preview=True)
         else:
-            bot.send_message(chat_id, clean,
-                             reply_markup=reply_markup, disable_web_page_preview=True)
+            bot.send_message(chat_id, clean, reply_markup=reply_markup, disable_web_page_preview=True)
         return True
     except Exception as e:
         logger.warning(f"send_premium {chat_id}: {e}")
         return False
 
-def send_media_premium(chat_id: int, msg: types.Message, method: str = "photo") -> bool:
+def send_media_premium(chat_id: int, msg: types.Message, method: str, reply_markup=None) -> bool:
     try:
         caption = msg.caption or ""
         clean_cap, cap_ents = convert_premium_emojis(caption)
 
         if method == "photo":
-            bot.send_photo(chat_id, msg.photo[-1].file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
+            bot.send_photo(chat_id, msg.photo[-1].file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None, reply_markup=reply_markup)
         elif method == "video":
-            bot.send_video(chat_id, msg.video.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None, supports_streaming=True)
+            bot.send_video(chat_id, msg.video.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None, supports_streaming=True, reply_markup=reply_markup)
         elif method == "document":
-            bot.send_document(chat_id, msg.document.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
+            bot.send_document(chat_id, msg.document.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None, reply_markup=reply_markup)
         elif method == "voice":
-            bot.send_voice(chat_id, msg.voice.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
+            bot.send_voice(chat_id, msg.voice.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None, reply_markup=reply_markup)
         elif method == "audio":
-            bot.send_audio(chat_id, msg.audio.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
+            bot.send_audio(chat_id, msg.audio.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None, reply_markup=reply_markup)
         elif method == "animation":
-            bot.send_animation(chat_id, msg.animation.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
+            bot.send_animation(chat_id, msg.animation.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None, reply_markup=reply_markup)
         elif method == "sticker":
-            bot.send_sticker(chat_id, msg.sticker.file_id)
+            bot.send_sticker(chat_id, msg.sticker.file_id, reply_markup=reply_markup)
         return True
     except Exception as e:
         logger.warning(f"send_media {chat_id}: {e}")
         return False
 
-def deliver_message(to_chat: int, msg: types.Message) -> bool:
+def deliver_message(to_chat: int, msg: types.Message, reply_markup=None) -> bool:
     try:
         if msg.text:
-            return send_premium(to_chat, msg.text)
-        elif msg.photo: return send_media_premium(to_chat, msg, "photo")
-        elif msg.video: return send_media_premium(to_chat, msg, "video")
-        elif msg.document: return send_media_premium(to_chat, msg, "document")
-        elif msg.voice: return send_media_premium(to_chat, msg, "voice")
-        elif msg.audio: return send_media_premium(to_chat, msg, "audio")
-        elif msg.animation: return send_media_premium(to_chat, msg, "animation")
-        elif msg.sticker: return send_media_premium(to_chat, msg, "sticker")
+            return send_premium(to_chat, msg.text, reply_markup=reply_markup)
+        elif msg.photo: return send_media_premium(to_chat, msg, "photo", reply_markup)
+        elif msg.video: return send_media_premium(to_chat, msg, "video", reply_markup)
+        elif msg.document: return send_media_premium(to_chat, msg, "document", reply_markup)
+        elif msg.voice: return send_media_premium(to_chat, msg, "voice", reply_markup)
+        elif msg.audio: return send_media_premium(to_chat, msg, "audio", reply_markup)
+        elif msg.animation: return send_media_premium(to_chat, msg, "animation", reply_markup)
+        elif msg.sticker: return send_media_premium(to_chat, msg, "sticker", reply_markup)
         return False
     except Exception as e:
         logger.warning(f"deliver {to_chat}: {e}")
         return False
+
+# ═════════════════════════════════════════════
+# BUTTON PARSER (broadcast ke liye)
+# ═════════════════════════════════════════════
+def parse_buttons(text: str) -> list:
+    """har line me 'Text | URL' — list of dicts return karta hai"""
+    btns = []
+    if not text:
+        return btns
+    for line in text.strip().split("\n"):
+        if "|" not in line:
+            continue
+        parts = line.split("|", 1)
+        t = parts[0].strip()
+        u = parts[1].strip()
+        if not t or not u:
+            continue
+        # basic url check
+        if not (u.startswith("http://") or u.startswith("https://") or u.startswith("tg://")):
+            continue
+        btns.append({"text": t, "url": u})
+        if len(btns) >= 5:
+            break
+    return btns
+
+def build_kb_from_list(btns: list):
+    if not btns:
+        return None
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for b in btns:
+        kb.add(types.InlineKeyboardButton(b["text"], url=b["url"]))
+    return kb
 
 # ═════════════════════════════════════════════
 # KEYBOARDS
@@ -172,8 +205,10 @@ def main_panel_kb() -> types.InlineKeyboardMarkup:
         types.InlineKeyboardButton("⚙️ Join Message", callback_data="menu_joinmsg"),
         types.InlineKeyboardButton("📊 Stats", callback_data="menu_stats"),
     )
-    kb.add(types.InlineKeyboardButton("🧠 Learn Emoji", callback_data="menu_learn"))
-    kb.add(types.InlineKeyboardButton("🧹 Clear Emojis", callback_data="menu_clear_emoji"))
+    kb.add(
+        types.InlineKeyboardButton("🧠 Learn Emoji", callback_data="menu_learn"),
+        types.InlineKeyboardButton("🧹 Clear Emojis", callback_data="menu_clear_emoji"),
+    )
     return kb
 
 def back_kb() -> types.InlineKeyboardMarkup:
@@ -253,10 +288,47 @@ def on_callback(c: types.CallbackQuery):
         return
 
     if cb == "menu_broadcast":
-        states[uid] = {"mode": "broadcast"}
-        txt = f"📢 <b>BROADCAST</b>\n\nJis message ko sab users ko bhejna hai, wahi message yahan bhej de.\n\n👥 target: <b>{len(data['users'])}</b> users"
+        states[uid] = {"mode": "broadcast_wait_msg"}
+        txt = (
+            "📢 <b>BROADCAST</b>\n\n"
+            "Jis message ko sab users ko bhejna hai, wahi message yahan bhej de "
+            "(text, photo, video, document, sticker — kuch bhi).\n\n"
+            f"👥 target: <b>{len(data['users'])}</b> users\n\n"
+            "message bhejne ke baad bot buttons puchhega."
+        )
         try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=back_kb())
         except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=back_kb())
+        return
+
+    # ── broadcast: buttons ke saath / bina ──
+    if cb == "bc_with_buttons":
+        # saved message + buttons maango
+        st = states.get(uid, {})
+        if st.get("mode") != "broadcast_buttons_wait":
+            return
+        st["mode"] = "broadcast_buttons_input"
+        states[uid] = st
+        txt = (
+            "🔘 <b>BUTTONS BHEJ</b>\n\n"
+            "format:\n"
+            "<code>Text 1 | https://url1.com\n"
+            "Text 2 | https://url2.com</code>\n\n"
+            "max 5 buttons."
+        )
+        try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=cancel_kb())
+        except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=cancel_kb())
+        return
+
+    if cb == "bc_no_buttons":
+        st = states.get(uid, {})
+        if st.get("mode") != "broadcast_buttons_wait":
+            return
+        saved_msg = st.get("saved_msg")
+        if not saved_msg:
+            states.pop(uid, None)
+            return
+        states.pop(uid, None)
+        do_broadcast(uid, chat_id, saved_msg, [])
         return
 
     if cb == "menu_personal":
@@ -291,7 +363,12 @@ def on_callback(c: types.CallbackQuery):
         return
 
     if cb == "menu_stats":
-        txt = f"📊 <b>STATS</b>\n\n👥 total users: <b>{len(data['users'])}</b>\n📥 join requests: <b>{len(data['req_users'])}</b>\n🧠 premium emojis: <b>{len(data.get('premium_emoji_map', {}))}</b>"
+        txt = (
+            f"📊 <b>STATS</b>\n\n"
+            f"👥 users: <b>{len(data['users'])}</b>\n"
+            f"📥 requests: <b>{len(data['req_users'])}</b>\n"
+            f"🧠 emojis: <b>{len(data.get('premium_emoji_map', {}))}</b>"
+        )
         try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=back_kb())
         except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=back_kb())
         return
@@ -303,7 +380,6 @@ def on_callback(c: types.CallbackQuery):
         except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=cancel_kb())
         return
 
-    # ── clear emoji: confirmation ──
     if cb == "menu_clear_emoji":
         count = len(data.get("premium_emoji_map", {}))
         if count == 0:
@@ -311,11 +387,7 @@ def on_callback(c: types.CallbackQuery):
             try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=back_kb())
             except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=back_kb())
             return
-        txt = (
-            f"🧹 <b>CLEAR EMOJIS</b>\n\n"
-            f"abhi <b>{count}</b> emoji saved hain.\n\n"
-            f"⚠️ ye sab delete ho jaayenge. pakka?"
-        )
+        txt = f"🧹 <b>CLEAR EMOJIS</b>\n\nabhi <b>{count}</b> emoji saved hain.\n\n⚠️ ye sab delete ho jaayenge. pakka?"
         kb = types.InlineKeyboardMarkup(row_width=2)
         kb.add(
             types.InlineKeyboardButton("✅ Haan, delete", callback_data="clear_emoji_confirm"),
@@ -325,14 +397,29 @@ def on_callback(c: types.CallbackQuery):
         except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=kb)
         return
 
-    # ── clear emoji: actual delete ──
     if cb == "clear_emoji_confirm":
         data["premium_emoji_map"] = {}
         save_data()
-        txt = "✅ saare premium emojis delete ho gaye.\n\nab naye se shuru kar sakta hai — 🧠 Learn Emoji se."
+        txt = "✅ saare premium emojis delete ho gaye."
         try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=back_kb())
         except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=back_kb())
         return
+
+# ═════════════════════════════════════════════
+# BROADCAST EXECUTOR
+# ═════════════════════════════════════════════
+def do_broadcast(admin_uid: int, chat_id: int, saved_msg: types.Message, btns: list):
+    kb = build_kb_from_list(btns)
+    users = list(data["users"])
+    send_premium(chat_id, f"📢 broadcasting to {len(users)} users...")
+    sent = failed = 0
+    for u in users:
+        if deliver_message(u, saved_msg, reply_markup=kb): sent += 1
+        else: failed += 1
+    report = f"✅ sent: {sent}"
+    if failed: report += f"\n❌ failed: {failed}"
+    send_premium(chat_id, report)
+    show_main_panel(chat_id, name="Admin")
 
 # ═════════════════════════════════════════════
 # ADMIN STATE HANDLER
@@ -374,20 +461,40 @@ def admin_state_handler(m: types.Message):
         deliver_message(target, m)
         return
 
-    if mode == "broadcast":
-        states.pop(uid, None)
-        users = list(data["users"])
-        send_premium(m.chat.id, f"📢 broadcasting to {len(users)} users...")
-        sent = failed = 0
-        for u in users:
-            if deliver_message(u, m): sent += 1
-            else: failed += 1
-        report = f"✅ sent: {sent}"
-        if failed: report += f"\n❌ failed: {failed}"
-        send_premium(m.chat.id, report)
-        show_main_panel(m.chat.id, name=m.from_user.first_name or "Admin")
+    # ── broadcast: message mila, ab buttons puchega ──
+    if mode == "broadcast_wait_msg":
+        # saved message rखo, buttons puchega
+        states[uid] = {"mode": "broadcast_buttons_wait", "saved_msg": m}
+        kb = types.InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            types.InlineKeyboardButton("🔘 Haan, buttons lagao", callback_data="bc_with_buttons"),
+            types.InlineKeyboardButton("⏭️ Nahi, bina buttons", callback_data="bc_no_buttons"),
+        )
+        bot.send_message(
+            m.chat.id,
+            "✅ message saved.\n\nis message ke saath <b>buttons</b> lagane hain?",
+            parse_mode="HTML", reply_markup=kb
+        )
         return
-        
+
+    # ── broadcast: buttons input mila, ab bhej ──
+    if mode == "broadcast_buttons_input":
+        saved_msg = st.get("saved_msg")
+        if not saved_msg:
+            states.pop(uid, None)
+            send_premium(m.chat.id, "❌ saved message nahi mila")
+            return
+        btns = parse_buttons(m.text or "")
+        if not btns:
+            send_premium(
+                m.chat.id,
+                "❌ koi valid button nahi mila.\nformat: <code>Text | https://url.com</code>"
+            )
+            return
+        states.pop(uid, None)
+        do_broadcast(uid, m.chat.id, saved_msg, btns)
+        return
+
     if mode == "learn_emoji":
         if not m.entities:
             bot.send_message(m.chat.id, "❌ koi premium emoji nahi mila. premium emoji bhejo.")
