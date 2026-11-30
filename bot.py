@@ -53,7 +53,7 @@ def save_data():
 
 data = load_data()
 
-# { admin_uid: {"mode": "...", "target": int?} }
+# state: { admin_uid: {"mode": "...", "target": int?} }
 states: dict[int, dict] = {}
 
 # ═════════════════════════════════════════════
@@ -110,7 +110,7 @@ def back_kb() -> types.InlineKeyboardMarkup:
 
 def cancel_kb() -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup()
-    kb.add(types.InlineKeyboardButton("❌ Cancel", callback_data="menu_main"))
+    kb.add(types.InlineKeyboardButton("❌ Cancel", callback_data="cancel_chat"))
     return kb
 
 def reply_user_kb(uid: int) -> types.InlineKeyboardMarkup:
@@ -168,6 +168,17 @@ def on_callback(c: types.CallbackQuery):
     msg_id = c.message.message_id
     bot.answer_callback_query(c.id)
 
+    # ── cancel chat (reply mode band) ──
+    if cb == "cancel_chat":
+        states.pop(uid, None)
+        try:
+            bot.edit_message_text("❌ chat closed.",
+                                  chat_id, msg_id)
+        except Exception:
+            pass
+        show_main_panel(chat_id, name=c.from_user.first_name or "Admin")
+        return
+
     if cb == "menu_main":
         states.pop(uid, None)
         show_main_panel(chat_id, edit_msg_id=msg_id,
@@ -208,9 +219,11 @@ def on_callback(c: types.CallbackQuery):
         target = int(cb.split("_", 1)[1])
         states[uid] = {"mode": "personal_msg", "target": target}
         txt = (
-            f"↩️ <b>REPLY</b>\n\n"
+            f"↩️ <b>REPLY MODE ON</b>\n\n"
             f"user: <code>{target}</code>\n\n"
-            f"Jo message bhejna hai, ab bhej de — sirf isi user ko jaayega."
+            f"Ab jo bhi message bhejega — <b>sirf isi user</b> ko jaayega.\n"
+            f"Jab tak ❌ Cancel nahi dabayega, mode on rahega.\n"
+            f"Jitne messages chahiye bhej."
         )
         try:
             bot.edit_message_text(txt, chat_id, msg_id,
@@ -295,27 +308,22 @@ def admin_state_handler(m: types.Message):
         target = int(m.text.strip())
         states[uid] = {"mode": "personal_msg", "target": target}
         safe_send(m.chat.id,
-                  f"✅ user <code>{target}</code>\n\n"
-                  f"ab jo message bhejna hai bhej de — sirf isi user ko jaayega.",
+                  f"↩️ <b>REPLY MODE ON</b>\n\n"
+                  f"user: <code>{target}</code>\n\n"
+                  f"ab jo bhi message bhejega — sirf isi user ko jaayega.\n"
+                  f"cancel dabane tak on rahega.",
                   parse_mode="HTML", reply_markup=cancel_kb())
         return
 
+    # ── personal_msg: sirf target ko bhejta hai, koi "sent" msg nahi ──
     if mode == "personal_msg":
         target = st.get("target")
         if not target:
             states.pop(uid, None)
-            safe_send(m.chat.id, "❌ target nahi mila")
             return
-        ok = safe_copy(target, m.chat.id, m.message_id)
-        states.pop(uid, None)
-        if ok:
-            safe_send(m.chat.id, f"✅ message sent -> <code>{target}</code>",
-                      parse_mode="HTML")
-        else:
-            safe_send(m.chat.id,
-                      f"❌ <code>{target}</code> ko send nahi hua "
-                      f"(blocked / bot start nahi kiya)", parse_mode="HTML")
-        show_main_panel(m.chat.id, name=m.from_user.first_name or "Admin")
+        # silently bhej — koi confirmation nahi
+        safe_copy(target, m.chat.id, m.message_id)
+        # state clear NAHI karte — cancel dabane tak on rahega
         return
 
     if mode == "broadcast":
@@ -342,7 +350,6 @@ def admin_state_handler(m: types.Message):
 def on_join_request(req: types.ChatJoinRequest):
     uid = req.from_user.id
     add_req_user(uid)
-    # accept NAHI karte
     msg = data["join_message"] or "hello!"
     if safe_send(uid, msg):
         logger.info(f"join DM ok -> {uid}")
@@ -375,7 +382,7 @@ def user_to_admin(m: types.Message):
             bot.forward_message(aid, m.chat.id, m.message_id)
         except Exception as e:
             logger.warning(f"admin fwd {aid}: {e}")
-    safe_send(m.chat.id, "✅ message admin tak pahunch gaya")
+    # user ko confirmation nahi bhejte — silent
 
 # ═════════════════════════════════════════════
 # RENDER keep-alive
