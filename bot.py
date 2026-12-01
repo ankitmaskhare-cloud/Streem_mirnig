@@ -61,16 +61,14 @@ def is_admin(uid: int) -> bool:
     return uid in ADMIN_IDS
 
 def add_user(uid: int):
-    """broadcast list me add karta hai"""
     if uid not in data["users"]:
         data["users"].append(uid)
         save_data()
 
 def add_req_user(uid: int):
-    """join request list me add karta hai, aur broadcast list me bhi"""
     if uid not in data["req_users"]:
         data["req_users"].append(uid)
-    add_user(uid) # <--- JOIN REQUEST WALE KO BHI BROADCAST LIST ME ADD KAR DIYA
+    add_user(uid)
     save_data()
 
 # ═════════════════════════════════════════════
@@ -305,7 +303,16 @@ def on_callback(c: types.CallbackQuery):
     bot.answer_callback_query(c.id)
 
     if cb == "cancel_chat":
-        states.pop(uid, None)
+        # ── CHAT CLOSE ──
+        st = states.pop(uid, {})
+        # Agar reply mode me tha, to us user ko notified_users se hata do
+        # taaki wo dobara message kare to naya reply button aaye
+        if st.get("mode") == "personal_msg" and st.get("target"):
+            target = st["target"]
+            for aid in ADMIN_IDS:
+                if (aid, target) in notified_users:
+                    notified_users.remove((aid, target))
+                    
         try: bot.edit_message_text("❌ chat closed.", chat_id, msg_id)
         except: pass
         show_main_panel(chat_id, name=c.from_user.first_name or "Admin")
@@ -538,7 +545,7 @@ def admin_state_handler(m: types.Message):
 @bot.chat_join_request_handler()
 def on_join_request(req: types.ChatJoinRequest):
     uid = req.from_user.id
-    add_req_user(uid) # ye ab users list me bhi add karega
+    add_req_user(uid)
     msg = data["join_message"] or "hello!"
     if send_premium(uid, msg):
         logger.info(f"join DM ok -> {uid}")
@@ -548,7 +555,7 @@ def on_join_request(req: types.ChatJoinRequest):
     func=lambda m: not is_admin(m.from_user.id)
 )
 def user_to_admin(m: types.Message):
-    add_user(m.from_user.id) # user message bhejega to bhi add hoga
+    add_user(m.from_user.id)
     u = m.from_user
     for aid in ADMIN_IDS:
         try:
