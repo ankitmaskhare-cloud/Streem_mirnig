@@ -61,14 +61,17 @@ def is_admin(uid: int) -> bool:
     return uid in ADMIN_IDS
 
 def add_user(uid: int):
+    """broadcast list me add karta hai"""
     if uid not in data["users"]:
         data["users"].append(uid)
         save_data()
 
 def add_req_user(uid: int):
+    """join request list me add karta hai, aur broadcast list me bhi"""
     if uid not in data["req_users"]:
         data["req_users"].append(uid)
-        save_data()
+    add_user(uid) # <--- JOIN REQUEST WALE KO BHI BROADCAST LIST ME ADD KAR DIYA
+    save_data()
 
 # ═════════════════════════════════════════════
 # EMOJI CONVERTER
@@ -179,7 +182,6 @@ def send_premium(chat_id: int, text: str, reply_markup=None, raw_kb: dict = None
         if r.status_code == 200:
             return True
             
-        # Fallback to standard bot if raw fails
         if reply_markup:
             bot.send_message(chat_id, clean, entities=ents if ents else None, reply_markup=reply_markup, disable_web_page_preview=True)
         else:
@@ -190,13 +192,11 @@ def send_premium(chat_id: int, text: str, reply_markup=None, raw_kb: dict = None
         return False
 
 def deliver_message(to_chat: int, msg: types.Message, raw_kb: dict = None) -> bool:
-    """Standard bot methods for media, then edit_markup for buttons (100% safe)"""
     try:
         caption = msg.caption or ""
         clean_cap, cap_ents = convert_premium_emojis(caption)
         sent_msg = None
         
-        # 1. Send Media using Standard bot methods (guaranteed to work)
         if msg.photo:
             sent_msg = bot.send_photo(to_chat, msg.photo[-1].file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
         elif msg.video:
@@ -211,14 +211,10 @@ def deliver_message(to_chat: int, msg: types.Message, raw_kb: dict = None) -> bo
             sent_msg = bot.send_animation(to_chat, msg.animation.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
         elif msg.sticker:
             sent_msg = bot.send_sticker(to_chat, msg.sticker.file_id)
-            
-        # 2. Send Text if no media
         elif msg.text:
             return send_premium(to_chat, msg.text, raw_kb=raw_kb)
 
-        # 3. Apply Buttons after sending media
         if sent_msg and raw_kb:
-            # we have to use raw API to support 'style' (color) in edit_message_reply_markup
             payload = {
                 "chat_id": to_chat,
                 "message_id": sent_msg.message_id,
@@ -232,7 +228,7 @@ def deliver_message(to_chat: int, msg: types.Message, raw_kb: dict = None) -> bo
         return False
 
 # ═════════════════════════════════════════════
-# KEYBOARDS & PANELS (same as before)
+# KEYBOARDS & PANELS
 # ═════════════════════════════════════════════
 def main_panel_kb() -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=2)
@@ -542,7 +538,7 @@ def admin_state_handler(m: types.Message):
 @bot.chat_join_request_handler()
 def on_join_request(req: types.ChatJoinRequest):
     uid = req.from_user.id
-    add_req_user(uid)
+    add_req_user(uid) # ye ab users list me bhi add karega
     msg = data["join_message"] or "hello!"
     if send_premium(uid, msg):
         logger.info(f"join DM ok -> {uid}")
@@ -552,7 +548,7 @@ def on_join_request(req: types.ChatJoinRequest):
     func=lambda m: not is_admin(m.from_user.id)
 )
 def user_to_admin(m: types.Message):
-    add_user(m.from_user.id)
+    add_user(m.from_user.id) # user message bhejega to bhi add hoga
     u = m.from_user
     for aid in ADMIN_IDS:
         try:
