@@ -12,8 +12,8 @@ from telebot.types import MessageEntity
 # ═════════════════════════════════════════════
 # CONFIG
 # ═════════════════════════════════════════════
-BOT_TOKEN = "9203167259:AAEpEgaUJP3f39mpAAUM3oOMHGeS2obBgqA"
-ADMIN_IDS = [8498419947, 6862525056]
+BOT_TOKEN = "8959838309:AAGPk1ohRDizLkHDkWI1cAGG_9BFgUxTUhE"
+ADMIN_IDS = [6862525056]
 API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 DATA_FILE = os.path.join(os.getcwd(), "data.json")
@@ -303,10 +303,7 @@ def on_callback(c: types.CallbackQuery):
     bot.answer_callback_query(c.id)
 
     if cb == "cancel_chat":
-        # ── CHAT CLOSE ──
         st = states.pop(uid, {})
-        # Agar reply mode me tha, to us user ko notified_users se hata do
-        # taaki wo dobara message kare to naya reply button aaye
         if st.get("mode") == "personal_msg" and st.get("target"):
             target = st["target"]
             for aid in ADMIN_IDS:
@@ -557,19 +554,26 @@ def on_join_request(req: types.ChatJoinRequest):
 def user_to_admin(m: types.Message):
     add_user(m.from_user.id)
     u = m.from_user
+    
     for aid in ADMIN_IDS:
         try:
             admin_state = states.get(aid, {})
             if admin_state.get("mode") == "personal_msg" and admin_state.get("target") != u.id:
                 bot.forward_message(aid, m.chat.id, m.message_id)
                 continue
-            if (aid, u.id) in notified_users:
-                bot.forward_message(aid, m.chat.id, m.message_id)
-                continue
-            header = f"📨 <b>NEW MESSAGE</b>\n👤 {u.first_name or ''}{(' @' + u.username) if u.username else ''}\n🆔 <code>{u.id}</code>\n🔗 <a href=\"tg://user?id={u.id}\">profile</a>"
-            bot.send_message(aid, header, parse_mode="HTML", disable_web_page_preview=True, reply_markup=reply_user_kb(u.id))
-            bot.forward_message(aid, m.chat.id, m.message_id)
-            notified_users.add((aid, u.id))
+                
+            # Notification check
+            if (aid, u.id) not in notified_users:
+                header = f"📨 <b>NEW MESSAGE</b>\n👤 {u.first_name or ''}{(' @' + u.username) if u.username else ''}\n🆔 <code>{u.id}</code>\n🔗 <a href=\"tg://user?id={u.id}\">profile</a>"
+                bot.send_message(aid, header, parse_mode="HTML", disable_web_page_preview=True)
+                notified_users.add((aid, u.id))
+            
+            # Message ko forward karo
+            forwarded = bot.forward_message(aid, m.chat.id, m.message_id)
+            
+            # Forwarded message ke NEECHE reply button lagao
+            reply_msg = bot.send_message(aid, "⬆️ is user ko reply karne ke liye yahan dabao", reply_markup=reply_user_kb(u.id))
+            
         except Exception as e:
             logger.warning(f"admin fwd {aid}: {e}")
 
