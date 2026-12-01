@@ -108,10 +108,9 @@ def convert_premium_emojis(text: str):
     return text, entities
 
 # ═════════════════════════════════════════════
-# BUTTON PARSER — Text | URL/color/row:X
+# BUTTON PARSER
 # ═════════════════════════════════════════════
 def parse_buttons(text: str) -> list:
-    """har line parse karta hai: Text | URL/color/row:X"""
     btns = []
     if not text:
         return btns
@@ -128,7 +127,6 @@ def parse_buttons(text: str) -> list:
 
         color = None
         row = 0
-        # row nikaalo
         if "/row:" in rest:
             up = rest.rsplit("/row:", 1)
             rest = up[0].strip()
@@ -136,18 +134,16 @@ def parse_buttons(text: str) -> list:
                 row = int(up[1].strip())
             except:
                 row = 0
-        # color nikaalo
         if "/color:" in rest:
             up = rest.rsplit("/color:", 1)
             rest = up[0].strip()
             color = color_map.get(up[1].strip().lower())
         else:
-            # shortcut format: URL/blue (last piece)
-            if rest.count("/") >= 3:  # http:// ya https:// ke baad /
+            if rest.count("/") >= 3:
                 maybe = rest.rsplit("/", 1)
                 if maybe[1].lower() in color_map:
                     rest = maybe[0]
-                    color = color_map[maybe[1].lower()]
+                    color = color_map.get(maybe[1].lower())
 
         url = rest.strip()
         if not (url.startswith("http://") or url.startswith("https://") or url.startswith("tg://")):
@@ -158,7 +154,6 @@ def parse_buttons(text: str) -> list:
     return btns
 
 def build_raw_keyboard(btns: list) -> dict | None:
-    """raw API ke liye inline_keyboard JSON banata hai — style + row support"""
     if not btns:
         return None
     rows = {}
@@ -173,7 +168,7 @@ def build_raw_keyboard(btns: list) -> dict | None:
     return {"inline_keyboard": keyboard}
 
 # ═════════════════════════════════════════════
-# RAW SEND — direct API call, style + row support
+# RAW SEND
 # ═════════════════════════════════════════════
 def raw_send(chat_id: int, method: str, payload: dict) -> bool:
     try:
@@ -188,7 +183,6 @@ def raw_send(chat_id: int, method: str, payload: dict) -> bool:
         return False
 
 def send_premium(chat_id: int, text: str, reply_markup=None, raw_kb: dict = None) -> bool:
-    """text bhejta hai premium emoji + optional raw keyboard"""
     try:
         clean, ents = convert_premium_emojis(text)
         payload = {
@@ -205,7 +199,6 @@ def send_premium(chat_id: int, text: str, reply_markup=None, raw_kb: dict = None
         if raw_kb:
             payload["reply_markup"] = raw_kb
         elif reply_markup:
-            # fallback: telebot keyboard -> try to json
             payload["reply_markup"] = {
                 "inline_keyboard": [[{"text": b.text, "url": b.url} for b in row]
                                     for row in reply_markup.keyboard]
@@ -264,13 +257,35 @@ def deliver_message(to_chat: int, msg: types.Message, raw_kb: dict = None) -> bo
     try:
         if msg.text:
             return send_premium(to_chat, msg.text, raw_kb=raw_kb)
-        elif msg.photo: return send_media_raw(to_chat, msg, "photo", raw_kb)
-        elif msg.video: return send_media_raw(to_chat, msg, "video", raw_kb)
-        elif msg.document: return send_media_raw(to_chat, msg, "document", raw_kb)
-        elif msg.voice: return send_media_raw(to_chat, msg, "voice", raw_kb)
-        elif msg.audio: return send_media_raw(to_chat, msg, "audio", raw_kb)
-        elif msg.animation: return send_media_raw(to_chat, msg, "animation", raw_kb)
-        elif msg.sticker: return send_media_raw(to_chat, msg, "sticker", raw_kb)
+        elif msg.photo: 
+            if send_media_raw(to_chat, msg, "photo", raw_kb): return True
+            # fallback
+            try: bot.send_photo(to_chat, msg.photo[-1].file_id, caption=msg.caption or "", reply_markup=types.InlineKeyboardMarkup() if not raw_kb else None); return True
+            except: return False
+        elif msg.video: 
+            if send_media_raw(to_chat, msg, "video", raw_kb): return True
+            try: bot.send_video(to_chat, msg.video.file_id, caption=msg.caption or "", supports_streaming=True); return True
+            except: return False
+        elif msg.document: 
+            if send_media_raw(to_chat, msg, "document", raw_kb): return True
+            try: bot.send_document(to_chat, msg.document.file_id, caption=msg.caption or ""); return True
+            except: return False
+        elif msg.voice: 
+            if send_media_raw(to_chat, msg, "voice", raw_kb): return True
+            try: bot.send_voice(to_chat, msg.voice.file_id, caption=msg.caption or ""); return True
+            except: return False
+        elif msg.audio: 
+            if send_media_raw(to_chat, msg, "audio", raw_kb): return True
+            try: bot.send_audio(to_chat, msg.audio.file_id, caption=msg.caption or ""); return True
+            except: return False
+        elif msg.animation: 
+            if send_media_raw(to_chat, msg, "animation", raw_kb): return True
+            try: bot.send_animation(to_chat, msg.animation.file_id, caption=msg.caption or ""); return True
+            except: return False
+        elif msg.sticker: 
+            if send_media_raw(to_chat, msg, "sticker", raw_kb): return True
+            try: bot.send_sticker(to_chat, msg.sticker.file_id); return True
+            except: return False
         return False
     except Exception as e:
         logger.warning(f"deliver {to_chat}: {e}")
