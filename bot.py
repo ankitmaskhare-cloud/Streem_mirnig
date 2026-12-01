@@ -653,4 +653,66 @@ def admin_state_handler(m: types.Message):
                 learned_count += 1
         if learned_count > 0:
             save_data()
-            send_premium(m.chat.id, f"✅ {learned_count} emoji
+            send_premium(m.chat.id, f"✅ {learned_count} emoji learn ho gaye!\nTotal emojis: {len(data.get('premium_emoji_map', {}))}")
+        else:
+            bot.send_message(m.chat.id, "❌ koi custom_emoji nahi mila. Sirf premium emoji bhejo.")
+
+# ═════════════════════════════════════════════
+# JOIN REQUEST & USER MESSAGES
+# ═════════════════════════════════════════════
+@bot.chat_join_request_handler()
+def on_join_request(req: types.ChatJoinRequest):
+    uid = req.from_user.id
+    add_req_user(uid)
+    
+    if send_saved_join_message(uid):
+        logger.info(f"join DM ok -> {uid}")
+
+@bot.message_handler(
+    content_types=["text", "photo", "video", "document", "voice", "audio", "sticker", "animation"],
+    func=lambda m: not is_admin(m.from_user.id)
+)
+def user_to_admin(m: types.Message):
+    add_user(m.from_user.id)
+    u = m.from_user
+    
+    for aid in ADMIN_IDS:
+        try:
+            admin_state = states.get(aid, {})
+            if admin_state.get("mode") == "personal_msg" and admin_state.get("target") != u.id:
+                bot.forward_message(aid, m.chat.id, m.message_id)
+                continue
+                
+            if (aid, u.id) not in notified_users:
+                header = f"📨 <b>NEW MESSAGE</b>\n👤 {u.first_name or ''}{(' @' + u.username) if u.username else ''}\n🆔 <code>{u.id}</code>\n🔗 <a href=\"tg://user?id={u.id}\">profile</a>"
+                bot.send_message(aid, header, parse_mode="HTML", disable_web_page_preview=True)
+                notified_users.add((aid, u.id))
+            
+            bot.forward_message(aid, m.chat.id, m.message_id)
+            bot.send_message(aid, "⬆️ is user ko reply karne ke liye yahan dabao", reply_markup=reply_user_kb(u.id))
+            
+        except Exception as e:
+            logger.warning(f"admin fwd {aid}: {e}")
+
+# ═════════════════════════════════════════════
+# RENDER keep-alive
+# ═════════════════════════════════════════════
+flask_app = Flask(__name__)
+
+@flask_app.route("/")
+def home():
+    return "ok"
+
+def run_web():
+    port = int(os.environ.get("PORT", 8000))
+    flask_app.run("0.0.0.0", port=port)
+
+if __name__ == "__main__":
+    logger.info("starting...")
+    threading.Thread(target=run_web, daemon=True).start()
+    try:
+        me = bot.get_me()
+        logger.info(f"@{me.username} ready")
+    except Exception as e:
+        logger.error(f"get_me: {e}")
+    bot.infinity_polling(timeout=20, long_polling_timeout=10)
