@@ -422,6 +422,74 @@ def show_join_manager(chat_id: int, msg_id: int = None):
 # ═════════════════════════════════════════════
 # START & CALLBACKS
 # ═════════════════════════════════════════════
+
+def send_welcome_contents(chat_id: int) -> bool:
+    """Send every saved welcome item (text/media) with its configured buttons."""
+    contents = data.get("welcome_contents", [])
+    if not contents:
+        return False
+
+    sent_any = False
+    for item in contents:
+        try:
+            content_type = item.get("type", "text")
+            content = item.get("content", "")
+            caption = item.get("caption", "") or ""
+            raw_kb = build_raw_keyboard(item.get("buttons", []))
+
+            if content_type == "text":
+                ok = send_premium(chat_id, content, raw_kb=raw_kb)
+                sent_any = sent_any or ok
+                continue
+
+            sent_msg = None
+            if content_type == "photo":
+                sent_msg = bot.send_photo(chat_id, content, caption=caption or None)
+            elif content_type == "video":
+                sent_msg = bot.send_video(
+                    chat_id, content, caption=caption or None,
+                    supports_streaming=True
+                )
+            elif content_type == "document":
+                sent_msg = bot.send_document(
+                    chat_id, content, caption=caption or None
+                )
+            elif content_type == "audio":
+                sent_msg = bot.send_audio(
+                    chat_id, content, caption=caption or None
+                )
+            elif content_type == "voice":
+                sent_msg = bot.send_voice(
+                    chat_id, content, caption=caption or None
+                )
+            elif content_type == "animation":
+                sent_msg = bot.send_animation(
+                    chat_id, content, caption=caption or None
+                )
+            elif content_type == "sticker":
+                sent_msg = bot.send_sticker(chat_id, content)
+            else:
+                logger.warning("Unknown welcome content type: %s", content_type)
+                continue
+
+            if sent_msg:
+                if raw_kb and not apply_raw_keyboard(
+                    chat_id, sent_msg.message_id, raw_kb
+                ):
+                    logger.warning(
+                        "Welcome content sent but buttons could not be attached "
+                        "(chat_id=%s, message_id=%s)",
+                        chat_id, sent_msg.message_id
+                    )
+                sent_any = True
+
+        except Exception as e:
+            logger.warning("send_welcome_contents chat_id=%s type=%s: %s",
+                           chat_id, item.get("type"), e)
+
+    return sent_any
+
+
 @bot.message_handler(commands=["start"])
 def cmd_start(m: types.Message):
     add_user(m.from_user.id)
