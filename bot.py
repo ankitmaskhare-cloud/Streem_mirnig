@@ -160,7 +160,23 @@ def parse_buttons(text: str) -> list:
         if not url.startswith(("http://", "https://", "tg://")):
             continue
 
-        btns.append({"text": label, "url": url, "color": color, "row": row})
+        # Premium custom emoji can be used as the button icon when placed
+        # at the beginning of the label. Telegram displays it before the text.
+        icon_custom_emoji_id = None
+        emoji_map = data.get("premium_emoji_map", {})
+        for premium_emoji, emoji_ids in emoji_map.items():
+            if premium_emoji and label.startswith(premium_emoji) and emoji_ids:
+                icon_custom_emoji_id = str(random.choice(emoji_ids))
+                label = label[len(premium_emoji):].lstrip()
+                break
+
+        btns.append({
+            "text": label,
+            "url": url,
+            "color": color,
+            "row": row,
+            "icon_custom_emoji_id": icon_custom_emoji_id
+        })
         if len(btns) >= 10:
             break
 
@@ -176,6 +192,8 @@ def build_raw_keyboard(btns: list) -> dict | None:
         item = {"text": b["text"], "url": b["url"]}
         if b.get("color"):
             item["style"] = b["color"]
+        if b.get("icon_custom_emoji_id"):
+            item["icon_custom_emoji_id"] = str(b["icon_custom_emoji_id"])
         rows[r].append(item)
     keyboard = [rows[k] for k in sorted(rows.keys())]
     return {"inline_keyboard": keyboard}
