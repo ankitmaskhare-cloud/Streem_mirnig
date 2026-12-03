@@ -435,6 +435,13 @@ def send_welcome_contents(chat_id: int) -> bool:
             content_type = item.get("type", "text")
             content = item.get("content", "")
             caption = item.get("caption", "") or ""
+            # Convert learned premium emoji in saved media captions into
+            # Telegram custom-emoji entities before sending the media.
+            clean_caption, caption_entities = convert_premium_emojis(caption)
+            caption_kwargs = {
+                "caption": clean_caption or None,
+                "caption_entities": caption_entities if caption_entities else None,
+            }
             raw_kb = build_raw_keyboard(item.get("buttons", []))
 
             if content_type == "text":
@@ -444,27 +451,27 @@ def send_welcome_contents(chat_id: int) -> bool:
 
             sent_msg = None
             if content_type == "photo":
-                sent_msg = bot.send_photo(chat_id, content, caption=caption or None)
+                sent_msg = bot.send_photo(chat_id, content, **caption_kwargs)
             elif content_type == "video":
                 sent_msg = bot.send_video(
-                    chat_id, content, caption=caption or None,
-                    supports_streaming=True
+                    chat_id, content, supports_streaming=True,
+                    **caption_kwargs
                 )
             elif content_type == "document":
                 sent_msg = bot.send_document(
-                    chat_id, content, caption=caption or None
+                    chat_id, content, **caption_kwargs
                 )
             elif content_type == "audio":
                 sent_msg = bot.send_audio(
-                    chat_id, content, caption=caption or None
+                    chat_id, content, **caption_kwargs
                 )
             elif content_type == "voice":
                 sent_msg = bot.send_voice(
-                    chat_id, content, caption=caption or None
+                    chat_id, content, **caption_kwargs
                 )
             elif content_type == "animation":
                 sent_msg = bot.send_animation(
-                    chat_id, content, caption=caption or None
+                    chat_id, content, **caption_kwargs
                 )
             elif content_type == "sticker":
                 sent_msg = bot.send_sticker(chat_id, content)
