@@ -224,18 +224,46 @@ def apply_raw_keyboard(chat_id: int, message_id: int, raw_kb: dict) -> bool:
 # ═════════════════════════════════════════════
 # SEND HELPERS
 # ═════════════════════════════════════════════
-def send_premium(chat_id: int, text: str, reply_markup=None, raw_kb: dict = None) -> bool:
+def entities_to_api(entities):
+    """Convert Telegram entities to Bot API JSON, retaining each original custom emoji ID."""
+    converted = []
+    for ent in entities or []:
+        item = {"type": ent.type, "offset": ent.offset, "length": ent.length}
+        for field in ("url", "language", "custom_emoji_id"):
+            value = getattr(ent, field, None)
+            if value is not None:
+                item[field] = str(value) if field == "custom_emoji_id" else value
+        user = getattr(ent, "user", None)
+        if user is not None:
+            try:
+                item["user"] = user.to_dict()
+            except Exception:
+                pass
+        converted.append(item)
+    return converted
+
+
+def send_premium(chat_id: int, text: str, reply_markup=None, raw_kb: dict = None,
+                 original_entities=None) -> bool:
     try:
-        clean, ents = convert_premium_emojis(text)
+        # Original Telegram entities take priority: same-looking premium emojis
+        # can have different IDs, and each ID must stay attached to its position.
+        if original_entities is not None:
+            clean = text
+            ents = original_entities
+            api_entities = entities_to_api(ents)
+        else:
+            clean, ents = convert_premium_emojis(text)
+            api_entities = entities_to_api(ents)
+
         payload = {"text": clean, "disable_web_page_preview": True}
-        
-        if ents:
-            payload["entities"] = [{"type": "custom_emoji", "offset": e.offset, "length": e.length, "custom_emoji_id": e.custom_emoji_id} for e in ents]
+        if api_entities:
+            payload["entities"] = api_entities
         if raw_kb:
             payload["reply_markup"] = raw_kb
         elif reply_markup:
             payload["reply_markup"] = {"inline_keyboard": [[{"text": b.text, "url": b.url} for b in row] for row in reply_markup.keyboard]}
-            
+
         payload["chat_id"] = chat_id
         r = requests.post(f"{API_URL}/sendMessage", json=payload, timeout=20)
         try:
@@ -246,84 +274,67 @@ def send_premium(chat_id: int, text: str, reply_markup=None, raw_kb: dict = None
         if r.ok and result.get("ok"):
             return True
 
-        logger.warning(
-            "sendMessage API failed (%s): %s",
-            r.status_code,
-            result.get("description", r.text[:500]),
-        )
-
-        # Do not silently fall back to pyTelegramBotAPI when raw styled
-        # buttons were requested, because that fallback drops button styles.
+        logger.warning("sendMessage API failed (%s): %s",
+                       r.status_code, result.get("description", r.text[:500]))
         if raw_kb:
             return False
 
         if reply_markup:
-            bot.send_message(chat_id, clean, entities=ents if ents else None, reply_markup=reply_markup, disable_web_page_preview=True)
+            bot.send_message(chat_id, clean, entities=ents if ents else None,
+                             reply_markup=reply_markup, disable_web_page_preview=True)
         else:
-            bot.send_message(chat_id, clean, entities=ents if ents else None, disable_web_page_preview=True)
+            bot.send_message(chat_id, clean, entities=ents if ents else None,
+                             disable_web_page_preview=True)
         return True
     except Exception as e:
         logger.warning(f"send_premium {chat_id}: {e}")
         return False
 
+
 def deliver_message(to_chat: int, msg: types.Message, raw_kb: dict = None) -> bool:
     try:
         caption = msg.caption or ""
-        clean_cap, cap_ents = convert_premium_emojis(caption)
+        source_caption_entities = getattr(msg, "caption_entities", None)
+        if source_caption_entities:
+            clean_cap, cap_ents = caption, source_caption_entities
+        else:
+            clean_cap, cap_ents = convert_premium_emojis(caption)
+
         sent_msg = None
-        
-        if msg.photo: sent_msg = bot.send_photo(to_chat, msg.photo[-1].file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
-        elif msg.video: sent_msg = bot.send_video(to_chat, msg.video.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None, supports_streaming=True)
-        elif msg.document: sent_msg = bot.send_document(to_chat, msg.document.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
-        elif msg.voice: sent_msg = bot.send_voice(to_chat, msg.voice.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
-        elif msg.audio: sent_msg = bot.send_audio(to_chat, msg.audio.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
-        elif msg.animation: sent_msg = bot.send_animation(to_chat, msg.animation.file_id, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
-        elif msg.sticker: sent_msg = bot.send_sticker(to_chat, msg.sticker.file_id)
-        elif msg.text: return send_premium(to_chat, msg.text, raw_kb=raw_kb)
+        if msg.photo:
+            sent_msg = bot.send_photo(to_chat, msg.photo[-1].file_id, caption=clean_cap,
+                                      caption_entities=cap_ents if cap_ents else None)
+        elif msg.video:
+            sent_msg = bot.send_video(to_chat, msg.video.file_id, caption=clean_cap,
+                                      caption_entities=cap_ents if cap_ents else None,
+                                      supports_streaming=True)
+        elif msg.document:
+            sent_msg = bot.send_document(to_chat, msg.document.file_id, caption=clean_cap,
+                                         caption_entities=cap_ents if cap_ents else None)
+        elif msg.voice:
+            sent_msg = bot.send_voice(to_chat, msg.voice.file_id, caption=clean_cap,
+                                      caption_entities=cap_ents if cap_ents else None)
+        elif msg.audio:
+            sent_msg = bot.send_audio(to_chat, msg.audio.file_id, caption=clean_cap,
+                                      caption_entities=cap_ents if cap_ents else None)
+        elif msg.animation:
+            sent_msg = bot.send_animation(to_chat, msg.animation.file_id, caption=clean_cap,
+                                          caption_entities=cap_ents if cap_ents else None)
+        elif msg.sticker:
+            sent_msg = bot.send_sticker(to_chat, msg.sticker.file_id)
+        elif msg.text:
+            source_entities = getattr(msg, "entities", None)
+            return send_premium(to_chat, msg.text, raw_kb=raw_kb,
+                                original_entities=source_entities if source_entities else None)
 
         if sent_msg and raw_kb:
             if not apply_raw_keyboard(to_chat, sent_msg.message_id, raw_kb):
                 return False
-            
         return True
     except Exception as e:
         logger.warning(f"deliver {to_chat}: {e}")
         return False
 
-def send_welcome_contents(to_chat: int):
-    """Join request aane par saare contents ek ke baad ek bhejta hai"""
-    contents = data.get("welcome_contents", [])
-    if not contents:
-        return False
-        
-    for item in contents:
-        mtype = item.get("type")
-        content = item.get("content", "")
-        caption = item.get("caption", "")
-        raw_kb = build_raw_keyboard(item.get("buttons", []))
-        
-        try:
-            sent_msg = None
-            if mtype == "text":
-                send_premium(to_chat, content, raw_kb=raw_kb)
-                continue
-            elif mtype == "photo":
-                clean_cap, cap_ents = convert_premium_emojis(caption)
-                sent_msg = bot.send_photo(to_chat, content, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
-            elif mtype == "video":
-                clean_cap, cap_ents = convert_premium_emojis(caption)
-                sent_msg = bot.send_video(to_chat, content, caption=clean_cap, caption_entities=cap_ents if cap_ents else None, supports_streaming=True)
-            elif mtype == "document":
-                clean_cap, cap_ents = convert_premium_emojis(caption)
-                sent_msg = bot.send_document(to_chat, content, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
-                
-            if sent_msg and raw_kb:
-                if not apply_raw_keyboard(to_chat, sent_msg.message_id, raw_kb):
-                    continue
-        except Exception as e:
-            logger.warning(f"send_welcome_contents {to_chat}: {e}")
-            
-    return True
 
 # ═════════════════════════════════════════════
 # PANELS & MENUS
