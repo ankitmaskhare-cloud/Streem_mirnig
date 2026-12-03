@@ -424,24 +424,26 @@ def show_join_manager(chat_id: int, msg_id: int = None):
 # ═════════════════════════════════════════════
 
 def send_welcome_contents(chat_id: int) -> bool:
-    """Send every saved welcome item (text/media) with its configured buttons."""
+    """Send saved welcome content, preserving exact premium-emoji IDs and offsets."""
     contents = data.get("welcome_contents", [])
     if not contents:
         return False
 
     sent_any = False
+    media_methods = {
+        "photo": ("sendPhoto", "photo"),
+        "video": ("sendVideo", "video"),
+        "document": ("sendDocument", "document"),
+        "audio": ("sendAudio", "audio"),
+        "voice": ("sendVoice", "voice"),
+        "animation": ("sendAnimation", "animation"),
+    }
+
     for item in contents:
         try:
             content_type = item.get("type", "text")
             content = item.get("content", "")
             caption = item.get("caption", "") or ""
-            # Convert learned premium emoji in saved media captions into
-            # Telegram custom-emoji entities before sending the media.
-            clean_caption, caption_entities = convert_premium_emojis(caption)
-            caption_kwargs = {
-                "caption": clean_caption or None,
-                "caption_entities": caption_entities if caption_entities else None,
-            }
             raw_kb = build_raw_keyboard(item.get("buttons", []))
 
             if content_type == "text":
@@ -449,50 +451,63 @@ def send_welcome_contents(chat_id: int) -> bool:
                 sent_any = sent_any or ok
                 continue
 
-            sent_msg = None
-            if content_type == "photo":
-                sent_msg = bot.send_photo(chat_id, content, **caption_kwargs)
-            elif content_type == "video":
-                sent_msg = bot.send_video(
-                    chat_id, content, supports_streaming=True,
-                    **caption_kwargs
-                )
-            elif content_type == "document":
-                sent_msg = bot.send_document(
-                    chat_id, content, **caption_kwargs
-                )
-            elif content_type == "audio":
-                sent_msg = bot.send_audio(
-                    chat_id, content, **caption_kwargs
-                )
-            elif content_type == "voice":
-                sent_msg = bot.send_voice(
-                    chat_id, content, **caption_kwargs
-                )
-            elif content_type == "animation":
-                sent_msg = bot.send_animation(
-                    chat_id, content, **caption_kwargs
-                )
-            elif content_type == "sticker":
-                sent_msg = bot.send_sticker(chat_id, content)
-            else:
+            if content_type == "sticker":
+                bot.send_sticker(chat_id, content)
+                sent_any = True
+                continue
+
+            method_info = media_methods.get(content_type)
+            if not method_info:
                 logger.warning("Unknown welcome content type: %s", content_type)
                 continue
 
-            if sent_msg:
-                if raw_kb and not apply_raw_keyboard(
-                    chat_id, sent_msg.message_id, raw_kb
-                ):
-                    logger.warning(
-                        "Welcome content sent but buttons could not be attached "
-                        "(chat_id=%s, message_id=%s)",
-                        chat_id, sent_msg.message_id
-                    )
+            method, media_field = method_info
+
+            # Prefer the exact entities captured from the admin's original
+            # caption. This preserves duplicate-looking emojis with different IDs
+            # and their exact positions instead of remapping by visible glyph.
+            saved_entities = item.get("caption_entities")
+            if saved_entities is None:
+                _, converted_entities = convert_premium_emojis(caption)
+                caption_entities = entities_to_api(converted_entities)
+            else:
+                caption_entities = saved_entities
+
+            payload = {
+                "chat_id": chat_id,
+                media_field: content,
+            }
+            if caption:
+                payload["caption"] = caption
+            if caption_entities:
+                payload["caption_entities"] = caption_entities
+            if raw_kb:
+                payload["reply_markup"] = raw_kb
+            if content_type == "video":
+                payload["supports_streaming"] = True
+
+            response = requests.post(
+                f"{API_URL}/{method}", json=payload, timeout=30
+            )
+            try:
+                result = response.json()
+            except Exception:
+                result = {}
+
+            if response.ok and result.get("ok"):
                 sent_any = True
+            else:
+                logger.warning(
+                    "Welcome %s failed (%s): %s",
+                    content_type, response.status_code,
+                    result.get("description", response.text[:500])
+                )
 
         except Exception as e:
-            logger.warning("send_welcome_contents chat_id=%s type=%s: %s",
-                           chat_id, item.get("type"), e)
+            logger.warning(
+                "send_welcome_contents chat_id=%s type=%s: %s",
+                chat_id, item.get("type"), e
+            )
 
     return sent_any
 
@@ -713,7 +728,18 @@ def admin_state_handler(m: types.Message):
             send_premium(m.chat.id, "❌ koi valid media nahi mila.")
             return
             
-        data["welcome_contents"].append({"type": mtype, "content": file_id, "caption": m.caption or "", "buttons": []})
+        # Store Telegram's original caption entities, including each exact
+        # custom_emoji_id and UTF-16 offset. Do not infer IDs from emoji glyphs.
+        original_caption_entities = entities_to_api(
+            getattr(m, "caption_entities", None)
+        )
+        data["welcome_contents"].append({
+            "type": mtype,
+            "content": file_id,
+            "caption": m.caption or "",
+            "caption_entities": original_caption_entities,
+            "buttons": []
+        })
         save_data()
         states.pop(uid, None)
         show_join_manager(m.chat.id)
