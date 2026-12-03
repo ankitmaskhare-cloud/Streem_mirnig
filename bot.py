@@ -99,7 +99,7 @@ def convert_premium_emojis(text: str):
                 break
             utf16_offset = len(text[:pos].encode('utf-16-le')) // 2
             utf16_length = len(plan_emoji.encode('utf-16-le')) // 2
-            selected_id = random.choice(emoji_ids)
+            selected_id = emoji_ids[0]  # Stable choice: same plain-text emoji always maps to the first learned ID
             entities.append(MessageEntity(
                 type="custom_emoji",
                 offset=utf16_offset,
@@ -166,7 +166,7 @@ def parse_buttons(text: str) -> list:
         emoji_map = data.get("premium_emoji_map", {})
         for premium_emoji, emoji_ids in emoji_map.items():
             if premium_emoji and label.startswith(premium_emoji) and emoji_ids:
-                icon_custom_emoji_id = str(random.choice(emoji_ids))
+                icon_custom_emoji_id = str(emoji_ids[0])  # Keep button icon mapping stable for duplicate plain-text emojis
                 label = label[len(premium_emoji):].lstrip()
                 break
 
@@ -418,7 +418,10 @@ def cmd_start(m: types.Message):
         states.pop(m.from_user.id, None)
         show_main_panel(m.chat.id, name=m.from_user.first_name or "Admin")
     else:
-        send_premium(m.chat.id, "hello! aap yahan message kar sakte ho, admin tak pahunchega. 🙂")
+        # Manual /start par bhi wahi configured welcome contents bhejo
+        # jo channel join request par bheje jaate hain.
+        if not send_welcome_contents(m.chat.id):
+            send_premium(m.chat.id, "hello! aap yahan message kar sakte ho, admin tak pahunchega. 🙂")
 
 @bot.callback_query_handler(func=lambda c: True)
 def on_callback(c: types.CallbackQuery):
