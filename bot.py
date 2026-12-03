@@ -3,6 +3,7 @@ import json
 import logging
 import threading
 import random
+import re
 import requests
 from flask import Flask
 import telebot
@@ -12,7 +13,7 @@ from telebot.types import MessageEntity
 # ═════════════════════════════════════════════
 # CONFIG
 # ═════════════════════════════════════════════
-BOT_TOKEN = "8959838309:AAGPk1ohRDizLkHDkWI1cAGG_9BFgUxTUhE"
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "PASTE_NEW_BOT_TOKEN_HERE")
 ADMIN_IDS = [8498419947, 6862525056]
 API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
@@ -113,44 +114,56 @@ def convert_premium_emojis(text: str):
 # BUTTONS PARSER
 # ═════════════════════════════════════════════
 def parse_buttons(text: str) -> list:
+    """Parse button lines: Text | URL/color/row:N (or URL/row:N/color)."""
     btns = []
     if not text:
         return btns
-    color_map = {"blue": "primary", "green": "success", "red": "danger",
-                 "primary": "primary", "success": "success", "danger": "danger"}
-    for line in text.strip().split("\n"):
+
+    color_map = {
+        "blue": "primary", "primary": "primary",
+        "green": "success", "success": "success",
+        "red": "danger", "danger": "danger",
+    }
+
+    for line in text.strip().splitlines():
         if "|" not in line:
             continue
-        parts = line.split("|", 1)
-        t = parts[0].strip()
-        rest = parts[1].strip()
-        if not t or not rest:
+
+        label, value = line.split("|", 1)
+        label = label.strip()
+        value = value.strip()
+        if not label or not value:
             continue
 
         color = None
         row = 0
-        if "/row:" in rest:
-            up = rest.rsplit("/row:", 1)
-            rest = up[0].strip()
-            try: row = int(up[1].strip())
-            except: row = 0
-        if "/color:" in rest:
-            up = rest.rsplit("/color:", 1)
-            rest = up[0].strip()
-            color = color_map.get(up[1].strip().lower())
-        else:
-            if rest.count("/") >= 3:
-                maybe = rest.rsplit("/", 1)
-                if maybe[1].lower() in color_map:
-                    rest = maybe[0]
-                    color = color_map.get(maybe[1].lower())
 
-        url = rest.strip()
-        if not (url.startswith("http://") or url.startswith("https://") or url.startswith("tg://")):
+        # Row and color can be supplied in either order.
+        row_match = re.search(r"/row:(\d+)\s*$", value, flags=re.IGNORECASE)
+        if row_match:
+            try:
+                row = max(0, int(row_match.group(1)))
+            except ValueError:
+                row = 0
+            value = value[:row_match.start()].rstrip()
+
+        color_match = re.search(
+            r"/(?:color:)?(blue|green|red|primary|success|danger)\s*$",
+            value,
+            flags=re.IGNORECASE,
+        )
+        if color_match:
+            color = color_map[color_match.group(1).lower()]
+            value = value[:color_match.start()].rstrip()
+
+        url = value.strip()
+        if not url.startswith(("http://", "https://", "tg://")):
             continue
-        btns.append({"text": t, "url": url, "color": color, "row": row})
+
+        btns.append({"text": label, "url": url, "color": color, "row": row})
         if len(btns) >= 10:
             break
+
     return btns
 
 def build_raw_keyboard(btns: list) -> dict | None:
@@ -166,6 +179,29 @@ def build_raw_keyboard(btns: list) -> dict | None:
         rows[r].append(item)
     keyboard = [rows[k] for k in sorted(rows.keys())]
     return {"inline_keyboard": keyboard}
+
+# ═════════════════════════════════════════════
+# TELEGRAM INLINE KEYBOARD HELPER
+# ═════════════════════════════════════════════
+def apply_raw_keyboard(chat_id: int, message_id: int, raw_kb: dict) -> bool:
+    """Attach a styled inline keyboard and report Telegram API errors."""
+    try:
+        response = requests.post(
+            f"{API_URL}/editMessageReplyMarkup",
+            json={"chat_id": chat_id, "message_id": message_id, "reply_markup": raw_kb},
+            timeout=20,
+        )
+        result = response.json()
+        if response.ok and result.get("ok"):
+            return True
+        logger.warning(
+            "editMessageReplyMarkup failed (%s): %s",
+            response.status_code,
+            result.get("description", response.text[:500]),
+        )
+    except Exception as e:
+        logger.warning("apply_raw_keyboard %s: %s", chat_id, e)
+    return False
 
 # ═════════════════════════════════════════════
 # SEND HELPERS
@@ -184,9 +220,25 @@ def send_premium(chat_id: int, text: str, reply_markup=None, raw_kb: dict = None
             
         payload["chat_id"] = chat_id
         r = requests.post(f"{API_URL}/sendMessage", json=payload, timeout=20)
-        
-        if r.status_code == 200: return True
-            
+        try:
+            result = r.json()
+        except Exception:
+            result = {}
+
+        if r.ok and result.get("ok"):
+            return True
+
+        logger.warning(
+            "sendMessage API failed (%s): %s",
+            r.status_code,
+            result.get("description", r.text[:500]),
+        )
+
+        # Do not silently fall back to pyTelegramBotAPI when raw styled
+        # buttons were requested, because that fallback drops button styles.
+        if raw_kb:
+            return False
+
         if reply_markup:
             bot.send_message(chat_id, clean, entities=ents if ents else None, reply_markup=reply_markup, disable_web_page_preview=True)
         else:
@@ -212,8 +264,8 @@ def deliver_message(to_chat: int, msg: types.Message, raw_kb: dict = None) -> bo
         elif msg.text: return send_premium(to_chat, msg.text, raw_kb=raw_kb)
 
         if sent_msg and raw_kb:
-            payload = {"chat_id": to_chat, "message_id": sent_msg.message_id, "reply_markup": raw_kb}
-            requests.post(f"{API_URL}/editMessageReplyMarkup", json=payload, timeout=20)
+            if not apply_raw_keyboard(to_chat, sent_msg.message_id, raw_kb):
+                return False
             
         return True
     except Exception as e:
@@ -248,8 +300,8 @@ def send_welcome_contents(to_chat: int):
                 sent_msg = bot.send_document(to_chat, content, caption=clean_cap, caption_entities=cap_ents if cap_ents else None)
                 
             if sent_msg and raw_kb:
-                payload = {"chat_id": to_chat, "message_id": sent_msg.message_id, "reply_markup": raw_kb}
-                requests.post(f"{API_URL}/editMessageReplyMarkup", json=payload, timeout=20)
+                if not apply_raw_keyboard(to_chat, sent_msg.message_id, raw_kb):
+                    continue
         except Exception as e:
             logger.warning(f"send_welcome_contents {to_chat}: {e}")
             
